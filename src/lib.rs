@@ -16,7 +16,9 @@
 use base64::Engine as _;
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use kite_sdk::gpui::{
-    App, ClickEvent, FontWeight, Rgba, SharedString, Window, div, prelude::*, px, rgb, rgba,
+    App, Bounds, ClickEvent, Element, ElementId, Entity, FontWeight, GlobalElementId,
+    InspectorElementId, LayoutId, Pixels, Rgba, SharedString, Style, Window, div, prelude::*,
+    px, rgb, rgba,
 };
 use kite_sdk::{Extension, ExtensionHost, export_extension};
 use md5::Digest as _;
@@ -1047,6 +1049,69 @@ enum UiAction {
     OutType(OutType),
 }
 
+/// Invisible element that replaces the input caret; it reports the caret
+/// rectangle to the launcher so the IME candidate window is shown next to it.
+struct CaretProbe {
+    entity: Entity<CodeHelperExtension>,
+}
+
+impl Element for CaretProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(1.).into();
+        style.size.height = px(18.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = self.entity.update(cx, |ext, _| {
+            ext.caret_bounds = Some([
+                bounds.left().as_f32(),
+                bounds.top().as_f32(),
+                1.0,
+                bounds.size.height.as_f32(),
+            ]);
+        });
+    }
+}
+
 struct CodeHelperExtension {
     host: ExtensionHost,
     page: Page,
@@ -1061,6 +1126,9 @@ struct CodeHelperExtension {
     uuid_value: String,
     show_timezone: bool,
     selected_timezones: Vec<&'static str>,
+    /// Caret rectangle in window logical pixels, reported to the launcher
+    /// through `kite_extension_caret_v1` so the IME candidate window follows.
+    caret_bounds: Option<[f32; 4]>,
 }
 
 impl CodeHelperExtension {
@@ -1636,6 +1704,7 @@ impl CodeHelperExtension {
     /// Single-line text editor view showing a window of the text around the
     /// cursor, the selection highlight and a caret.
     fn input_text_view(
+        entity: Entity<Self>,
         input: &str,
         cursor: usize,
         selection: Option<(usize, usize)>,
@@ -1661,6 +1730,9 @@ impl CodeHelperExtension {
                 .h(px(18.))
                 .rounded(px(1.))
                 .bg(accent())
+                .child(CaretProbe {
+                    entity: entity.clone(),
+                })
         };
 
         if input.is_empty() {
@@ -1852,6 +1924,7 @@ impl Extension for CodeHelperExtension {
             uuid_value,
             show_timezone: false,
             selected_timezones: Vec::new(),
+            caret_bounds: None,
         };
         extension.refresh();
         extension
@@ -1893,6 +1966,7 @@ impl Extension for CodeHelperExtension {
                 .overflow_hidden()
                 .cursor_text()
                 .child(Self::input_text_view(
+                    cx.entity(),
                     &self.input,
                     self.cursor,
                     self.selection(),
@@ -2066,7 +2140,7 @@ export_extension! {
     extension: CodeHelperExtension,
     id: "kite.codehelper",
     name: "编码小助手",
-    version: "0.1.0",
+    version: "0.1.1",
     author: "Kite",
     description: "时间转换、base64编解码、URL编解码、哈希加密、Unicode、UUID、进制转换、HTML转义",
     icon: "icons/terminal.svg",
@@ -2239,6 +2313,30 @@ pub extern "C" fn kite_extension_input_v1(
         ext.on_input_event(kind, &text, cx);
     });
     host.notify(cx);
+}
+
+/// Report the caret rectangle (window logical pixels) to the launcher so the
+/// IME candidate window is shown next to it. Returns false when unknown.
+#[unsafe(no_mangle)]
+pub extern "C" fn kite_extension_caret_v1(
+    instance: *mut std::ffi::c_void,
+    cx: &mut App,
+    out: *mut [f32; 4],
+) -> bool {
+    if instance.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: the instance pointer is created by `__kite_create` and stays
+    // valid while the host view is alive; `out` is a valid 4-float buffer.
+    let instance = unsafe { &*(instance as *const __KiteInstance) };
+    let rect = instance.entity.read(cx).caret_bounds;
+    match rect {
+        Some(rect) => {
+            unsafe { *out = rect };
+            true
+        }
+        None => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
