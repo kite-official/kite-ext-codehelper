@@ -1,10 +1,10 @@
 [package]
-name = "kite-ext-color"
-version = "0.2.0"
+name = "kite-ext-codehelper"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Kite 示例扩展：色彩编码转换与查看器"
+description = "Kite 的编码小助手扩展：时间戳、哈希、Base64、URL、Unicode、进制转换"
 
 [lib]
 crate-type = ["cdylib"]
@@ -14,3 +14,9 @@ crate-type = ["cdylib"]
 # See README.md for local development instructions.
 [dependencies]
 kite-sdk = { path = "../../crates/kite-sdk" }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
