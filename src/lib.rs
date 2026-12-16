@@ -2140,7 +2140,7 @@ export_extension! {
     extension: CodeHelperExtension,
     id: "kite.codehelper",
     name: "编码小助手",
-    version: "0.1.1",
+    version: "0.1.2",
     author: "Kite",
     description: "时间转换、base64编解码、URL编解码、哈希加密、Unicode、UUID、进制转换、HTML转义",
     icon: "icons/terminal.svg",
