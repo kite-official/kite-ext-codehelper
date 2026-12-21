@@ -35,8 +35,10 @@ jobs:
       - name: Install Rust toolchain
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          # Pin to the same compiler as the Kite host (build-actions uses
+          # 1.100.0): the plugin passes `&mut cpui::Ui` across the DLL boundary.
+          rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --profile minimal
+          rustup default 1.100.0-x86_64-pc-windows-msvc
           rustc --version
           cargo --version
 
