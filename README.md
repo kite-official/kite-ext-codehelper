@@ -1,77 +1,133 @@
 # kite-ext-codehelper
 
-Kite 的 **编码小助手**扩展（复刻 uTools「编码小助手 v2.1.1」），原生 Rust + GPUI 实现，无 WebView。
+Kite 的 **编码小助手**扩展（复刻 uTools「编码小助手 v2.1.1」），**Rust + CPUI 纯 CPU 立即模式渲染（kite-sdk 0.2 / 插件 ABI v1）**，无 WebView、无 GPU 依赖。
 
 ![编码小助手截图](docs/screenshot.png)
 
 ## 扩展功能
 
-包含 10 个工具页，可用对应关键字直接打开，也可以在扩展顶部的标签间随时切换：
+包含 10 个工具页。**ABI v1 下一个 DLL 只有一个唤起关键字**，本扩展沿用旧版首个命令的关键字 **`timestamp`**：
 
-| 工具 | 关键字 | 常用别名 | 说明 |
+> 在 Kite 搜索框输入 `timestamp `（关键字 + 空格）进入扩展，顶部标签栏可在 10 个工具之间切换。
+> 旧版的多关键字 / 别名（`md5`、`uuid`、`base64encode` 等）**不再能直接唤起插件**，改为在插件内以「命令 + 参数」的形式使用，例如 `timestamp md5 hello`、`timestamp base64decode SGVsbG8=`。
+
+| 工具 | 旧关键字（现为插件内命令） | 常用别名（现同为插件内命令） | 说明 |
 | --- | --- | --- | --- |
 | 时间戳转换 | `timestamp` | `date`、`unixtime`、`时间戳`、`时间转换`、`时间格式`、`日期转换` | 任意日期格式 / 秒级、毫秒级时间戳互转；显示本地时区、日期、UTC 标准时间，并可勾选 34 个常用时区同时对照 |
 | UUID 生成 | `uuid` | `guid`、`随机唯一值`、`唯一值` | 随机 UUID v4：小写 / 大写 / 去掉 `-` 小写 / 去掉 `-` 大写，可点击「重新生成」 |
 | 哈希计算 | `md5`、`sha1`、`sha224`、`sha256`、`sha384`、`sha512`、`hash` | `哈希`、`哈希加密`、`哈希计算`、`md5加密` 等 | 一次计算 MD5 / SHA1 / SHA224 / SHA256 / SHA384 / SHA512；触发的算法排在最前；支持小写 / 大写切换 |
 | Base64 编码 | `base64encode` | `base64`、`base64编码`、`b64encode`、`btoa` | 文本 UTF-8 → 标准 Base64 |
 | Base64 解码 | `base64decode` | `base64解码`、`b64decode`、`atob` | 标准 / URL-safe、缺省填充、换行以及 `data:...;base64,` 数据 URL 均可解码 |
-| URL 编码 | `urlencode` | `url编码`、`urlencode` | 与 JS `encodeURIComponent` 一致（保留 `-_.!~*'()`） |
-| URL 解码 | `urldecode` | `url解码`、`urldecode` | 与 JS `decodeURIComponent` 一致（`+` 保持为加号） |
+| URL 编码 | `urlencode` | `url编码`、`url转码` | 与 JS `encodeURIComponent` 一致（保留 `-_.!~*'()`） |
+| URL 解码 | `urldecode` | `url解码`、`urldecode解码`、`url解码转换` | 与 JS `decodeURIComponent` 一致（`+` 保持为加号） |
 | Unicode 编码转换 | `unicode` | `万国码`、`unicode编码`、`unicode转换` | 输出码位 `U+XXXX`、UTF-8 `\xXX`、UTF-16 `\uXXXX`、`\u{}`、HTML 实体（10/16 进制），支持小写 / 大写切换；输入 `\uXXXX`、`\u{...}`、`\xXX`、`U+XXXX`、`&#...;`、`&#x...;` 时自动识别并还原为字符 |
-| 进制转换 | `hex` | `进制转换`、`十六进制`、`hex` | 2 / 8 / 10 / 16 / 32 进制互转，支持 `0x`、`0b`、`0o` 前缀，超出 `Number.MAX_SAFE_INTEGER` 时按 uTools 行为截断 |
+| 进制转换 | `hex` | `进制转换`、`十六进制`、`二进制转换` | 2 / 8 / 10 / 16 / 32 进制互转，支持 `0x`、`0b`、`0o` 前缀，超出 `Number.MAX_SAFE_INTEGER` 时按 uTools 行为截断 |
 | HTML 转义字符 | `htmlescape` | `html转义`、`html转义字符`、`html实体` | `&quot;`、`&amp;`、`&lt;`、`&gt;`、`&nbsp;` 对照表 |
 
-界面与交互：
+## 使用方式
 
-- 每个结果卡片右侧带「复制」按钮，复制后底部显示 `✓ 已复制「…」` 提示；超过 1 万字符的结果按 uTools 方式截断显示（复制仍为完整内容）；
-- 输入框支持光标移动、Shift 选区、`Ctrl+A/C/V/X`、`Home/End`、退格与删除；
-- 支持在关键字后直接跟参数（保留原始大小写）：`md5 hello`、`base64decode SGVsbG8gV29ybGQ=`、
-  `urldecode a%20b`、`urlencode 你好`、`hex 0xFF`、`unicode U+4F60`、`timestamp 1700000000`；
-- 在启动器中搜索「编码小助手」会列出全部工具。
+- **进入扩展**：输入 `timestamp ` 进入，默认显示「时间戳」工具，输入框自动填入当前时间并实时计算。
+- **标签栏**：点击顶部 10 个标签切换工具，当前工具高亮。哈希 / Unicode 页可在输入框右侧切换「小写 / 大写」；时间戳页点击「其他时区」可勾选 34 个时区对照，点「返回结果」回到结果列表。
+- **插件内命令**：`ctx.query()` 的第一个词若是旧关键字 / 别名（不区分大小写），就切换到对应工具并把剩余文本作为输入；否则整段文本作为当前工具的输入（初始为时间戳）：
+  - `timestamp 1700000000`、`timestamp 2024-01-01 12:00:00` → 时间戳工具；
+  - `timestamp md5 hello` → 哈希页，MD5 排最前，输入 `hello`；`timestamp sha256 hello`、`timestamp hash hello` 同理；
+  - `timestamp base64encode hello 世界`、`timestamp base64decode SGVsbG8gV29ybGQ=`；
+  - `timestamp urlencode a b`、`timestamp urldecode a%20b`；
+  - `timestamp unicode U+4F60U+597D`、`timestamp hex 0xFF`；
+  - `timestamp uuid`、`timestamp htmlescape`。
+- **输入编辑**：输入框使用 CPUI 的 `text_input`，自带光标、Shift 选区、IME、复制 / 粘贴 / 剪切、撤销 / 重做等。焦点在启动器搜索栏时继续输入的文字会同步进插件；在插件内输入框里的修改不会写回搜索栏。切换标签会重置该工具的输入（时间戳自动填当前时间，UUID 重新生成）。
+- **结果与复制**：每个结果卡片右侧带「复制」按钮，点击后复制完整结果，底部显示 `✓ 已复制「…」`，宿主同时弹出「已复制到剪贴板」提示；超过 1 万字符的结果只截断显示（追加 `......`），底部给出提示，复制仍是完整内容。结果值也可以直接拖选后复制。
+- 在启动器中搜索「编码小助手」同样可以找到并打开本扩展。
 
-> 说明：当前版本聚焦文本转换；uTools 中通过拖拽图片 / 文件触发的 Base64 图片编码与文件 Hash 暂未实现。
+![`timestamp md5 hello`：自动切到哈希页并预填 hello](docs/screenshot-query.png)
+
+上图：在搜索栏输入 `timestamp md5 hello` 进入扩展时，自动切到「哈希」页、把 MD5 排在最前，并把 `hello` 预填进输入框。
+
+> 说明：与旧版一致，当前版本聚焦文本转换；uTools 中通过拖拽图片 / 文件触发的 Base64 图片编码与文件 Hash 暂未实现。
 
 ## 安装
 
 从本仓库的 [Releases](https://github.com/kite-official/kite-ext-codehelper/releases) 下载最新的
-`kite-ext-codehelper-windows-x64.zip`，解压得到 `kite_ext_codehelper.dll`，放到 `kite.exe` 同级目录的
-`extensions\` 下（或 `%APPDATA%\Kite\extensions\`）：
+`kite-ext-codehelper-windows-x64.zip`，解压得到 `kite_ext_codehelper.dll`，放到以下任一位置：
 
-```text
-kite.exe
-extensions/
-  kite_ext_codehelper.dll
-```
+- `%APPDATA%\Kite\extensions\`（推荐；也可以在 Kite 的「设置 → 扩展」中拖入安装）；
+- `kite.exe` 同级的 `extensions\` 目录；
+- 设置环境变量 `KITE_PLUGIN_DIR` 指向 DLL 所在目录（设置后宿主只扫描该目录，适合本地开发与自动化测试）。
 
-打开 Kite 输入 `timestamp`、`md5`、`uuid`、`base64encode` 等关键字即可看到对应工具，回车打开。
-扩展 DLL 需要与 Kite 启动器来自同一构建渠道（同一 `kite-sdk` / `gpui` / 工具链，CI 已自动保证）。
-键盘/文本输入通过扩展导出的 `kite_extension_input_v1` 转发到扩展，需要支持该约定的 Kite 启动器。
+重启 Kite，在 **设置 → 扩展** 中确认「编码小助手」已加载，然后在搜索框输入 `timestamp ` 进入扩展。
+
+> 需要 Kite v0.4.0 及以上（插件 ABI v1、CPUI 0.4.2）。扩展 DLL 必须与宿主使用同一个 `cpui` 版本编译；
+> 旧版 GPUI 扩展 DLL 无法在新宿主中运行，请用本仓库的新版本替换旧的 `kite_ext_codehelper.dll`。
 
 ## 本地开发
 
-本地联调时把本仓库放进 Kite 源码的 `extensions/` 目录下构建，确保产物与启动器 ABI 一致：
+`Cargo.toml` 通过 `../kite/crates/kite-sdk` 引用 SDK，因此需要把 Kite 仓库（提供 `kite-sdk` 0.2 与 CPUI 0.4.2）与本仓库放在同一级目录：
 
-```powershell
-git clone https://github.com/kite-official/kite.git ..\kite
-# 将本仓库放到 ..\kite\extensions\kite-ext-codehelper（或直接在该目录开发）
-cd ..\kite
-cargo test -p kite-ext-codehelper
-cargo build --workspace
-# 运行 target\debug\kite.exe；扩展 DLL 位于同一 target 目录
+```text
+kite-official/
+  kite/                  # Kite 宿主与 crates/kite-sdk 0.2（CPUI 0.4.2）
+  kite-ext-codehelper/   # 本仓库
 ```
 
-也可以直接推送到 GitHub 让 Actions 构建（推荐）。仓库自带的 `.github/workflows/release.yml` 调用
-[kite-build-actions](https://github.com/kite-official/kite-build-actions) 的 `build-extension.yml`：
-检出 `kite_ref` 指定的 Kite 工作区 → 拷入扩展 → 运行 `cargo test` / `cargo build --release` →
-打包 `kite-ext-codehelper-windows-x64.zip` 并在推送 `v*` 标签时创建 Release。
+```powershell
+git clone https://github.com/kite-official/kite.git ..\kite   # 若还没有 Kite 仓库
+cd ..\kite-ext-codehelper
+
+# 纯逻辑单元测试：时间解析、哈希、Base64、URL、Unicode、进制、HTML 转义、命令解析、截断等
+cargo test
+
+# 构建 cdylib（产物 target\release\kite_ext_codehelper.dll）
+cargo build --release
+```
+
+安装到本地 Kite 验证：
+
+```powershell
+# 方式一：复制到用户扩展目录（之后每次重新构建都要再复制一次）
+New-Item -ItemType Directory -Force "$env:APPDATA\Kite\extensions" | Out-Null
+Copy-Item target\release\kite_ext_codehelper.dll "$env:APPDATA\Kite\extensions\" -Force
+
+# 方式二：只让本次启动的 Kite 扫描构建目录
+$env:KITE_PLUGIN_DIR = "$PWD\target\release"
+```
+
+重启 Kite 后，在 **设置 → 扩展** 中应看到「编码小助手」；搜索框输入 `timestamp ` 即可进入。
+
+开发期还可以用 Kite 自带的离屏预览工具（`crates/kite-launcher/src/bin/kite-preview.rs`，不打开窗口、不占用桌面）检查渲染：
+
+```powershell
+$preview = "..\kite\target\debug\kite-preview.exe"   # 按 Kite 仓库实际的构建目录调整
+$w = "$env:TEMP\kite-codehelper-preview"
+New-Item -ItemType Directory -Force "$w\plugins", "$w\data" | Out-Null
+Copy-Item target\release\kite_ext_codehelper.dll "$w\plugins\" -Force
+$env:KITE_DATA_DIR = "$w\data"; $env:KITE_PLUGIN_DIR = "$w\plugins"
+& $preview "$w\shot.bmp" --ext-keyword timestamp --frames 4
+& $preview "$w\shot-query.bmp" --ext-keyword timestamp --query "timestamp md5 hello" --frames 4
+```
+
+预览产物是 BMP（可转成 PNG）；`docs/screenshot.png` 即由 `--ext-keyword timestamp` 的预览图转换而来。预览 stdout 应包含 `plugin: 编码小助手 (timestamp) v0.2.0`，且没有 `plugin error`。
+
+构建要求与注意事项：
+
+- Windows x64 + MSVC 工具链，edition 2024（Rust 1.85+；本项目在 1.100 工具链上构建验证）；
+- `cpui = "=0.4.2"` 必须与宿主加载的 CPUI 版本**完全一致**；`kite-sdk` 使用同一份 Kite 仓库的 0.2（插件 ABI v1）；
+- `[lib] crate-type = ["cdylib"]`，不要设置 `panic = "abort"`：SDK 依赖 `catch_unwind` 在 ABI 边界拦截 panic；
+- 自包含的 `Cargo.lock` 已提交，`cargo test --locked` / `cargo build --release --locked` 可直接复现。
+
+本仓库的 `.github/workflows/release.yml` 是自包含的工作流：检出本仓库与 Kite（`kite_ref: main`，提供 ABI v1 / CPUI 0.4.2）为同级目录 →
+`cargo test --locked` → `cargo build --release --locked` → 打包 `kite-ext-codehelper-windows-x64.zip` 并上传 artifact，
+推送 `v*` 标签时创建 / 更新 GitHub Release。Kite 发布 v0.4.0 之后可把 `kite_ref` 固定到该标签。
 
 ## 目录结构
 
 ```text
-Cargo.toml                      包名、cdylib 目标、kite-sdk 路径依赖（../../crates/kite-sdk）
-src/lib.rs                      各工具纯函数实现（时间解析、哈希、Base64、URL、Unicode、进制、HTML 转义）、
-                                GPUI 界面、export_extension!、kite_extension_input_v1、单元测试
-.github/workflows/release.yml   调用 kite-build-actions 构建并发布 DLL
+Cargo.toml                      包名、cdylib 目标、kite-sdk 0.2 / CPUI 0.4.2 依赖
+Cargo.lock                      依赖锁定（含 kite-sdk 0.2、cpui 0.4.2）
+src/lib.rs                      纯计算函数（时间解析、哈希、Base64、URL、Unicode、进制、HTML 转义）、
+                                CPUI 界面、Plugin 实现、export_plugin!、单元测试
+.github/workflows/release.yml   自包含的测试 / 构建 / 打包 / 发布工作流
+docs/screenshot.png             CPUI 界面预览截图（kite-preview 生成）
+docs/screenshot-query.png       `timestamp md5 hello` 查询预填效果截图
 README.md
 LICENSE
 ```

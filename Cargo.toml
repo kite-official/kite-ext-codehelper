@@ -1,22 +1,30 @@
 [package]
 name = "kite-ext-codehelper"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Kite 的编码小助手扩展：时间戳、哈希、Base64、URL、Unicode、进制转换"
+description = "Kite 的编码小助手扩展：时间戳、UUID、哈希、Base64、URL、Unicode、进制转换、HTML 转义（kite-sdk 0.2 / CPUI 插件 ABI v1）"
 
 [lib]
 crate-type = ["cdylib"]
 
-# When this repository is built by kite-build-actions it is copied into
-# `extensions/<name>` of a kite checkout, so this path resolves to kite's SDK.
-# See README.md for local development instructions.
+# 本地开发时 Kite 仓库与本仓库是同级目录：
+#   kite-official/kite                 （提供 kite-sdk 0.2 与 CPUI 0.4.2）
+#   kite-official/kite-ext-codehelper  （本仓库）
+# 因此 kite-sdk 的路径是 ../kite/crates/kite-sdk。
+# 插件是 cdylib，必须在运行时与宿主加载的 CPUI 版本精确一致（=0.4.2）。
 [dependencies]
-kite-sdk = { path = "../../crates/kite-sdk" }
+kite-sdk = { path = "../kite/crates/kite-sdk" }
+cpui = "=0.4.2"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
+
+# 不要设置 panic = "abort"：SDK 依赖 catch_unwind 在 ABI 边界拦截插件 panic。
+[profile.release]
+opt-level = "s"
+strip = true

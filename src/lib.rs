@@ -1,6 +1,11 @@
 //! Kite 扩展：编码小助手（复刻 uTools 编码小助手 v2.1.1）。
 //!
-//! 包含以下页面（通过启动器关键字直接打开，也可在扩展顶部标签间切换）：
+//! 基于 `kite-sdk` 0.2（Kite 插件 ABI v1）与 CPUI 0.4.2 的纯 CPU 立即模式界面：
+//! 一个 DLL 只对应一个唤起关键字 [`CodeHelperPlugin::KEYWORD`]（`timestamp`），进入后通过
+//! 顶部标签栏切换全部 10 个工具；`ctx.query()` 可以直接作为当前工具的输入，也可以用
+//! 「旧关键字 + 参数」的形式（例如 `timestamp md5 hello`）切换到对应工具。
+//!
+//! 页面：
 //! * 时间戳：任意时间格式 / 时间戳（秒、毫秒）互转，支持本地时区、UTC 与多时区对照；
 //! * UUID：随机唯一值（UUID v4）的小写/大写/去横线格式，支持重新生成；
 //! * 哈希：MD5、SHA1、SHA224、SHA256、SHA384、SHA512，支持大小写切换；
@@ -10,65 +15,28 @@
 //! * 进制转换：2 / 8 / 10 / 16 / 32 进制（支持 `0x`、`0b`、`0o` 前缀）；
 //! * HTML 转义字符对照。
 //!
-//! 键盘/文本输入由启动器通过可选的 `kite_extension_input_v1` 导出转发进来，
-//! 这样扩展可以在不升级 ABI 的情况下接收完整的编辑事件。
+//! 纯计算函数与界面分离，单元测试见文件末尾。输入光标、选区、IME 与复制粘贴由 CPUI 的
+//! `text_input` 提供，不再需要旧版的自定义输入元素与 `kite_extension_*` 事件转发。
+
+use std::borrow::Cow;
 
 use base64::Engine as _;
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use kite_sdk::gpui::{
-    App, Bounds, ClickEvent, Element, ElementId, Entity, FontWeight, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, Rgba, SharedString, Style, Window, div, prelude::*,
-    px, rgb, rgba,
-};
-use kite_sdk::{Extension, ExtensionHost, export_extension};
+use cpui::{CursorIcon, FontWeight, IconName, Style, Theme, Ui};
+use kite_sdk::{HostApi, Plugin, PluginCtx, export_plugin};
 use md5::Digest as _;
 use uuid::Uuid;
 
-// ---------------------------------------------------------------------------
-// Input event tags (must match kite-launcher's `input_element` constants)
-// ---------------------------------------------------------------------------
+/// 结果超过这个字符数时只截断显示，复制仍使用完整内容（与旧版 / uTools 行为一致）。
+const DISPLAY_LIMIT: usize = 10_000;
 
-const INPUT_TEXT: u32 = 0;
-const INPUT_BACKSPACE: u32 = 1;
-const INPUT_DELETE: u32 = 2;
-const INPUT_LEFT: u32 = 3;
-const INPUT_RIGHT: u32 = 4;
-const INPUT_SELECT_LEFT: u32 = 5;
-const INPUT_SELECT_RIGHT: u32 = 6;
-const INPUT_UP: u32 = 7;
-const INPUT_DOWN: u32 = 8;
-const INPUT_HOME: u32 = 9;
-const INPUT_END: u32 = 10;
-const INPUT_SELECT_ALL: u32 = 11;
-const INPUT_PASTE: u32 = 12;
-const INPUT_COPY: u32 = 13;
-const INPUT_CUT: u32 = 14;
-const INPUT_ENTER: u32 = 15;
-
-// ---------------------------------------------------------------------------
-// Palette
-// ---------------------------------------------------------------------------
-
-const SKY: u32 = 0x60A5FA;
-
-fn text_primary() -> Rgba {
-    rgb(0xE6EAF2)
-}
-fn text_muted() -> Rgba {
-    rgb(0x8D96AD)
-}
-fn text_dim() -> Rgba {
-    rgb(0x5F6880)
-}
-fn white(alpha: u8) -> Rgba {
-    rgba((0xFFFFFF << 8) | alpha as u32)
-}
-fn accent() -> Rgba {
-    rgb(SKY)
-}
-fn success() -> Rgba {
-    rgb(0x34D399)
-}
+/// 每个标签的固定高度，以及结果卡片的圆角、标签列宽等界面常量。
+const TAB_HEIGHT: f32 = 28.0;
+const CARD_RADIUS: f32 = 8.0;
+const CARD_GAP: f32 = 10.0;
+const CARD_PAD_X: f32 = 10.0;
+/// 「复制」按钮的固定宽度（图标 + 文字），用于给结果值算出精确的换行宽度。
+const COPY_BUTTON_WIDTH: f32 = 68.0;
 
 // ---------------------------------------------------------------------------
 // Pages, cards and timezone table
@@ -123,21 +91,6 @@ impl Page {
         }
     }
 
-    fn id(self) -> &'static str {
-        match self {
-            Page::Timestamp => "timestamp",
-            Page::Uuid => "uuid",
-            Page::Hash => "hash",
-            Page::Base64Encode => "base64encode",
-            Page::Base64Decode => "base64decode",
-            Page::UrlEncode => "urlencode",
-            Page::UrlDecode => "urldecode",
-            Page::Unicode => "unicode",
-            Page::Hex => "hex",
-            Page::HtmlEscape => "htmlescape",
-        }
-    }
-
     fn placeholder(self) -> &'static str {
         match self {
             Page::Timestamp => "任意时间格式，如 2024-01-01 12:00:00 或 1704067200",
@@ -177,11 +130,13 @@ impl Page {
         }
     }
 
-    /// Map a launcher keyword to the initial page and (for hash commands) the
-    /// algorithm that should be listed first.
-    fn from_keyword(keyword: &str) -> (Page, Option<&'static str>) {
+    /// 把旧版的命令关键字 / 别名映射到工具页；哈希类命令还会带上应排在最前的算法。
+    ///
+    /// ABI v1 下一个 DLL 只有一个唤起关键字，所以这里只用于插件内的命令解析
+    /// （`ctx.query()` 的第一个词），不再直接决定启动器关键字。
+    fn from_command(keyword: &str) -> Option<(Page, Option<&'static str>)> {
         let key = keyword.trim().to_lowercase();
-        match key.as_str() {
+        let parsed = match key.as_str() {
             "timestamp" | "date" | "unixtime" | "时间戳" | "时间转换" | "时间格式" | "日期转换"
             | "时间" | "unix时间戳" => (Page::Timestamp, None),
             "uuid" | "guid" | "uuid生成" | "guid生成" | "随机唯一值" | "唯一值"
@@ -198,15 +153,50 @@ impl Page {
             }
             "base64decode" | "base64解码" | "b64decode" | "atob" => (Page::Base64Decode, None),
             "urlencode" | "url编码" | "url转码" | "urlencode编码" => (Page::UrlEncode, None),
-            "urldecode" | "url解码" | "urldecode解码" => (Page::UrlDecode, None),
+            "urldecode" | "url解码" | "urldecode解码" | "url解码转换" => (Page::UrlDecode, None),
             "unicode" | "万国码" | "unicode编码" | "unicode转换" | "unicode编码转换"
             | "unicode编解码" => (Page::Unicode, None),
             "hex" | "进制转换" | "十六进制" | "二进制转换" | "hex转换" | "hexconvert" => {
                 (Page::Hex, None)
             }
             "htmlescape" | "html转义" | "html转义字符" | "html实体" => (Page::HtmlEscape, None),
-            _ => (Page::Timestamp, None),
-        }
+            _ => return None,
+        };
+        Some(parsed)
+    }
+}
+
+/// 解析 `ctx.query()`（关键字之后的文本）：空查询、旧关键字命令（带参数）或当前工具的原始参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueryIntent<'a> {
+    /// 没有任何参数：回到默认的时间戳工具并填入当前时间。
+    Empty,
+    /// 第一个词是旧关键字 / 别名：切换到对应工具，`rest` 作为输入。
+    Command {
+        page: Page,
+        algorithm: Option<&'static str>,
+        rest: &'a str,
+    },
+    /// 第一个词不是命令：整段文本作为一个参数（默认给当前工具，初始为时间戳）。
+    Raw(&'a str),
+}
+
+fn parse_query(query: &str) -> QueryIntent<'_> {
+    let text = query.trim();
+    if text.is_empty() {
+        return QueryIntent::Empty;
+    }
+    let (token, rest) = match text.find(|ch: char| ch.is_whitespace()) {
+        Some(index) => (&text[..index], text[index..].trim()),
+        None => (text, ""),
+    };
+    match Page::from_command(token) {
+        Some((page, algorithm)) => QueryIntent::Command {
+            page,
+            algorithm,
+            rest,
+        },
+        None => QueryIntent::Raw(text),
     }
 }
 
@@ -276,15 +266,6 @@ fn find_timezone(key: &str) -> Option<&'static TimeZoneInfo> {
 // ---------------------------------------------------------------------------
 // Pure conversions (unit tested below)
 // ---------------------------------------------------------------------------
-
-fn normalize_single_line(text: &str) -> String {
-    text.chars()
-        .map(|ch| match ch {
-            '\r' | '\n' | '\t' => ' ',
-            other => other,
-        })
-        .collect()
-}
 
 fn hex_digit_upper(value: u8) -> char {
     match value {
@@ -1007,1337 +988,569 @@ fn html_escape_cards() -> Vec<Card> {
     ]
 }
 
-// ---------------------------------------------------------------------------
-// Cursor helpers
-// ---------------------------------------------------------------------------
-
-fn prev_boundary(text: &str, index: usize) -> usize {
-    let mut cursor = index.min(text.len());
-    if cursor == 0 {
-        return 0;
+/// 结果值用于显示时的文本：超过 [`DISPLAY_LIMIT`] 个字符就截断并追加 `......`。
+/// 复制按钮始终使用 [`Card::value`] 里的完整内容。
+fn display_value(value: &str) -> Cow<'_, str> {
+    if value.chars().count() > DISPLAY_LIMIT {
+        let truncated: String = value.chars().take(DISPLAY_LIMIT).collect();
+        Cow::Owned(format!("{truncated}......"))
+    } else {
+        Cow::Borrowed(value)
     }
-    cursor -= 1;
-    while cursor > 0 && !text.is_char_boundary(cursor) {
-        cursor -= 1;
-    }
-    cursor
-}
-
-fn next_boundary(text: &str, index: usize) -> usize {
-    let mut cursor = index.min(text.len());
-    if cursor >= text.len() {
-        return text.len();
-    }
-    cursor += 1;
-    while cursor < text.len() && !text.is_char_boundary(cursor) {
-        cursor += 1;
-    }
-    cursor
 }
 
 // ---------------------------------------------------------------------------
-// Extension state
+// Plugin state
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum UiAction {
+/// 一次点击 / 选择产生的动作；在界面绘制结束后统一应用，避免同一帧前后状态不一致。
+enum Action {
     Page(Page),
-    CopyCard(usize),
+    Copy { label: String, value: String },
     RegenerateUuid,
     ToggleTimezonePanel,
-    ToggleTimezone(usize),
-    OutType(OutType),
+    ToggleTimezone(&'static str),
 }
 
-/// Invisible element that replaces the input caret; it reports the caret
-/// rectangle to the launcher so the IME candidate window is shown next to it.
-struct CaretProbe {
-    entity: Entity<CodeHelperExtension>,
-}
-
-impl Element for CaretProbe {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = px(1.).into();
-        style.size.height = px(18.).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Self::PrepaintState {
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        _window: &mut Window,
-        cx: &mut App,
-    ) {
-        let _ = self.entity.update(cx, |ext, _| {
-            ext.caret_bounds = Some([
-                bounds.left().as_f32(),
-                bounds.top().as_f32(),
-                1.0,
-                bounds.size.height.as_f32(),
-            ]);
-        });
-    }
-}
-
-struct CodeHelperExtension {
-    host: ExtensionHost,
+pub struct CodeHelperPlugin {
     page: Page,
     input: String,
-    cursor: usize,
-    sel_anchor: Option<usize>,
-    notice: Option<String>,
-    outputs: Vec<Card>,
-    hint: Option<String>,
     out_type: OutType,
     hash_order: Vec<&'static str>,
     uuid_value: String,
     show_timezone: bool,
     selected_timezones: Vec<&'static str>,
-    /// Caret rectangle in window logical pixels, reported to the launcher
-    /// through `kite_extension_caret_v1` so the IME candidate window follows.
-    caret_bounds: Option<[f32; 4]>,
+    notice: Option<String>,
+    /// 上一帧看到的 `ctx.query()`。搜索栏里的文本变化时才重新解析；插件自己的输入框
+    /// 不会修改搜索栏，所以两者互不覆盖。
+    last_query: Option<String>,
 }
 
-impl CodeHelperExtension {
-    fn selection(&self) -> Option<(usize, usize)> {
-        let anchor = self.sel_anchor?;
-        if anchor == self.cursor {
-            return None;
-        }
-        Some((anchor.min(self.cursor), anchor.max(self.cursor)))
-    }
-
-    fn delete_selection(&mut self) -> bool {
-        if let Some((start, end)) = self.selection() {
-            self.input.replace_range(start..end, "");
-            self.cursor = start;
-            self.sel_anchor = None;
-            true
+impl CodeHelperPlugin {
+    /// 切换到某个工具页并重置该页的状态（与旧版 `set_page` 行为一致）。
+    fn show_page(&mut self, page: Page, algorithm: Option<&'static str>) {
+        self.page = page;
+        self.out_type = page.default_out_type();
+        self.hash_order = hash_order_for(algorithm);
+        self.show_timezone = false;
+        self.notice = None;
+        if page == Page::Timestamp {
+            self.input = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         } else {
-            false
+            self.input.clear();
+        }
+        if page == Page::Uuid {
+            self.uuid_value = Uuid::new_v4().to_string();
         }
     }
 
-    fn insert_text(&mut self, text: &str) {
-        let cleaned = normalize_single_line(text);
-        if cleaned.is_empty() && self.selection().is_none() {
-            return;
-        }
-        self.delete_selection();
-        let position = self.cursor.min(self.input.len());
-        self.input.insert_str(position, &cleaned);
-        self.cursor = position + cleaned.len();
-        self.sel_anchor = None;
-        self.notice = None;
-    }
-
-    fn backspace(&mut self) {
-        if self.delete_selection() {
-            return;
-        }
-        if self.cursor == 0 {
-            return;
-        }
-        let previous = prev_boundary(&self.input, self.cursor);
-        self.input.replace_range(previous..self.cursor, "");
-        self.cursor = previous;
-        self.notice = None;
-    }
-
-    fn delete_forward(&mut self) {
-        if self.delete_selection() {
-            return;
-        }
-        if self.cursor >= self.input.len() {
-            return;
-        }
-        let next = next_boundary(&self.input, self.cursor);
-        self.input.replace_range(self.cursor..next, "");
-        self.notice = None;
-    }
-
-    fn move_cursor(&mut self, direction: i32, extend: bool) {
-        if !extend {
-            if let Some((start, end)) = self.selection() {
-                self.cursor = if direction < 0 { start } else { end };
-                self.sel_anchor = None;
-                return;
+    /// 用 `ctx.query()` 预填界面：空参数回到时间戳，旧关键字命令切换工具，其余作为当前工具输入。
+    fn apply_query(&mut self, query: &str) {
+        match parse_query(query) {
+            QueryIntent::Empty => self.show_page(Page::Timestamp, None),
+            QueryIntent::Command {
+                page,
+                algorithm,
+                rest,
+            } => {
+                self.show_page(page, algorithm);
+                if page.has_input() {
+                    self.input = rest.to_string();
+                    if page == Page::Timestamp && self.input.is_empty() {
+                        self.input = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    }
+                }
+            }
+            QueryIntent::Raw(text) => {
+                self.notice = None;
+                if self.page.has_input() {
+                    self.input = text.to_string();
+                }
             }
         }
-        let target = if direction < 0 {
-            prev_boundary(&self.input, self.cursor)
-        } else {
-            next_boundary(&self.input, self.cursor)
-        };
-        if extend {
-            if self.sel_anchor.is_none() {
-                self.sel_anchor = Some(self.cursor);
-            }
-            self.cursor = target;
-            if self.sel_anchor == Some(self.cursor) {
-                self.sel_anchor = None;
-            }
-        } else {
-            self.cursor = target;
-            self.sel_anchor = None;
-        }
-        self.notice = None;
     }
 
-    fn move_home(&mut self) {
-        self.cursor = 0;
-        self.sel_anchor = None;
-        self.notice = None;
-    }
-
-    fn move_end(&mut self) {
-        self.cursor = self.input.len();
-        self.sel_anchor = None;
-        self.notice = None;
-    }
-
-    fn select_all(&mut self) {
-        self.sel_anchor = Some(0);
-        self.cursor = self.input.len();
-    }
-
-    fn copy_selection_or_all(&mut self, cx: &mut Context<Self>) {
-        let content = match self.selection() {
-            Some((start, end)) => self.input[start..end].to_string(),
-            None => self.input.clone(),
-        };
-        if content.is_empty() {
-            return;
-        }
-        self.host.copy_to_clipboard(cx, content);
-        self.notice = Some("已复制输入内容".into());
-    }
-
-    fn cut_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some((start, end)) = self.selection() {
-            let content = self.input[start..end].to_string();
-            self.host.copy_to_clipboard(cx, content);
-            self.delete_selection();
-            self.notice = Some("已剪切输入内容".into());
+    fn switch_page(&mut self, page: Page) {
+        if self.page != page {
+            self.show_page(page, None);
         }
     }
 
-    fn refresh(&mut self) {
-        self.cursor = self.cursor.min(self.input.len());
-        if !self.input.is_char_boundary(self.cursor) {
-            self.cursor = prev_boundary(&self.input, self.cursor);
-        }
-        if let Some(anchor) = self.sel_anchor {
-            let clamped = anchor.min(self.input.len());
-            self.sel_anchor = if clamped == self.cursor {
-                None
-            } else {
-                Some(clamped)
-            };
-        }
-
-        self.outputs.clear();
-        self.hint = None;
-        let page = self.page;
-        match page {
+    /// 根据当前页面与输入计算结果卡片或提示（每帧在输入框绘制之后调用）。
+    fn compute_outputs(&self) -> (Vec<Card>, Option<String>) {
+        let mut outputs = Vec::new();
+        let mut hint = None;
+        match self.page {
             Page::Timestamp => {
                 if self.input.trim().is_empty() {
-                    self.hint = Some(format!("输入日期或时间戳，例如 {}、1704067200", {
+                    hint = Some(format!("输入日期或时间戳，例如 {}、1704067200", {
                         Local::now().format("%Y-%m-%d %H:%M:%S")
                     }));
                 } else if let Some(instant) = parse_time_input(&self.input) {
-                    self.outputs = timestamp_cards(&instant, &self.selected_timezones);
+                    outputs = timestamp_cards(&instant, &self.selected_timezones);
                 } else {
-                    self.hint = Some("无法识别的时间格式".into());
+                    hint = Some("无法识别的时间格式".into());
                 }
             }
             Page::Uuid => {
-                self.outputs = uuid_cards(&self.uuid_value);
+                outputs = uuid_cards(&self.uuid_value);
             }
             Page::Hash => {
                 if self.input.is_empty() {
-                    self.hint = Some("输入明文字符串后自动计算哈希".into());
+                    hint = Some("输入明文字符串后自动计算哈希".into());
                 } else {
-                    self.outputs = hash_cards(&self.input, &self.hash_order, self.out_type);
+                    outputs = hash_cards(&self.input, &self.hash_order, self.out_type);
                 }
             }
             Page::Base64Encode => {
                 if self.input.is_empty() {
-                    self.hint = Some("输入字符串后自动进行 Base64 编码".into());
+                    hint = Some("输入字符串后自动进行 Base64 编码".into());
                 } else {
-                    self.outputs = vec![Card::new("结果", base64_encode_text(&self.input))];
+                    outputs = vec![Card::new("结果", base64_encode_text(&self.input))];
                 }
             }
             Page::Base64Decode => {
                 let trimmed = self.input.trim();
                 if trimmed.is_empty() {
-                    self.hint = Some("输入 Base64 编码字符串后自动解码".into());
+                    hint = Some("输入 Base64 编码字符串后自动解码".into());
                 } else if let Some(decoded) = base64_decode_text(trimmed) {
-                    self.outputs = vec![Card::new("结果", decoded)];
+                    outputs = vec![Card::new("结果", decoded)];
                 } else {
-                    self.hint = Some("不是有效的 Base64 字符串".into());
+                    hint = Some("不是有效的 Base64 字符串".into());
                 }
             }
             Page::UrlEncode => {
                 if self.input.is_empty() {
-                    self.hint = Some("输入字符串后自动进行 URL 编码".into());
+                    hint = Some("输入字符串后自动进行 URL 编码".into());
                 } else {
-                    self.outputs = vec![Card::new("结果", encode_uri_component(&self.input))];
+                    outputs = vec![Card::new("结果", encode_uri_component(&self.input))];
                 }
             }
             Page::UrlDecode => {
                 if self.input.is_empty() {
-                    self.hint = Some("输入 URL 编码字符串后自动解码".into());
+                    hint = Some("输入 URL 编码字符串后自动解码".into());
                 } else {
                     match decode_uri_component(&self.input) {
-                        Ok(decoded) => self.outputs = vec![Card::new("结果", decoded)],
-                        Err(error) => self.hint = Some(error),
+                        Ok(decoded) => outputs = vec![Card::new("结果", decoded)],
+                        Err(error) => hint = Some(error),
                     }
                 }
             }
             Page::Unicode => {
                 if self.input.is_empty() {
-                    self.hint = Some("输入字符串后自动转换 Unicode 编码".into());
+                    hint = Some("输入字符串后自动转换 Unicode 编码".into());
                 } else {
-                    self.outputs = unicode_cards(&self.input, self.out_type);
+                    outputs = unicode_cards(&self.input, self.out_type);
                 }
             }
             Page::Hex => {
                 if self.input.trim().is_empty() {
-                    self.hint = Some("输入数字后自动转换进制（支持 0x、0b、0o 前缀）".into());
+                    hint = Some("输入数字后自动转换进制（支持 0x、0b、0o 前缀）".into());
                 } else if let Some(cards) = hex_cards(&self.input) {
-                    self.outputs = cards;
+                    outputs = cards;
                 } else {
-                    self.hint = Some("无效的数字".into());
+                    hint = Some("无效的数字".into());
                 }
             }
             Page::HtmlEscape => {
-                self.outputs = html_escape_cards();
+                outputs = html_escape_cards();
             }
         }
+        (outputs, hint)
     }
+}
 
-    fn seed_input_for(&self, page: Page) -> String {
-        match page {
-            Page::Timestamp => {
-                Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+// ---------------------------------------------------------------------------
+// CPUI views
+// ---------------------------------------------------------------------------
+
+/// 结果卡片：左侧标签、中间等宽结果值（可选中）、右侧「复制」按钮。
+/// 返回 `true` 表示这一帧点击了复制。
+fn card_view(ui: &mut Ui<'_>, card: &Card, label_width: f32, t: &Theme) -> bool {
+    let has_value = !card.value.is_empty();
+    let display = display_value(&card.value);
+    let mut copy_clicked = false;
+
+    ui.container(
+        Style::row()
+            .w_fill()
+            .px(CARD_PAD_X)
+            .py(8.0)
+            .gap(CARD_GAP)
+            .items_start()
+            .rounded(CARD_RADIUS)
+            .bg(t.surface)
+            .border(1.0, t.border),
+    )
+    .children(|ui| {
+        // 给结果值一个确定的宽度，让长串（哈希、Base64 等没有空格的长词）也能在卡片内换行。
+        // 直接 `.w_fill()` 会按文本的最小内容宽度排布，把「复制」按钮挤出卡片。
+        let available = ui.available_width();
+        let value_width =
+            (available - label_width - CARD_GAP * 2.0 - COPY_BUTTON_WIDTH).max(96.0);
+
+        ui.container(
+            Style::column()
+                .w(label_width)
+                .items_start()
+                .pt(1.5),
+        )
+        .children(|ui| {
+            ui.text(&card.label)
+                .text_size(12.0)
+                .text_color(t.muted_foreground);
+        });
+        if has_value {
+            ui.text(display.as_ref())
+                .mono()
+                .text_size(12.0)
+                .text_color(t.foreground)
+                .w(value_width)
+                .selectable();
+            if ui
+                .button("复制")
+                .small()
+                .w(COPY_BUTTON_WIDTH)
+                .outline()
+                .icon(IconName::Copy)
+                .clicked()
+            {
+                copy_clicked = true;
             }
-            _ => String::new(),
+        } else {
+            ui.text("—")
+                .mono()
+                .text_size(12.0)
+                .text_color(t.muted_foreground)
+                .w(value_width);
         }
+    });
+
+    copy_clicked
+}
+
+/// 标签列宽：时间戳与 HTML 页的标签较长，其余页面的标签较短，让结果值拥有更多空间。
+fn label_width_for(page: Page) -> f32 {
+    match page {
+        Page::Timestamp | Page::HtmlEscape => 200.0,
+        _ => 110.0,
     }
+}
 
-    fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        if self.page == page {
-            return;
-        }
-        self.page = page;
-        self.out_type = page.default_out_type();
-        self.show_timezone = false;
-        self.sel_anchor = None;
-        self.notice = None;
-        self.input = self.seed_input_for(page);
-        self.cursor = self.input.len();
-        match page {
-            Page::Uuid => {
-                self.uuid_value = Uuid::new_v4().to_string();
-            }
-            Page::Hash => {
-                self.hash_order = hash_order_for(None);
-            }
-            _ => {}
-        }
-        self.refresh();
-        self.host.notify(cx);
-    }
-
-    fn copy_value(&mut self, label: &str, value: &str, cx: &mut Context<Self>) {
-        if value.is_empty() {
-            return;
-        }
-        self.host.copy_to_clipboard(cx, value.to_string());
-        self.notice = Some(format!("已复制「{label}」"));
-    }
-
-    fn on_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
-        match action {
-            UiAction::Page(page) => {
-                self.set_page(page, cx);
-                return;
-            }
-            UiAction::CopyCard(index) => {
-                if let Some(card) = self.outputs.get(index).cloned() {
-                    self.copy_value(&card.label, &card.value, cx);
+/// 时区勾选行：整行可点击，勾选框与文字颜色随主题变化。返回 `true` 表示点击切换。
+fn timezone_row(
+    ui: &mut Ui<'_>,
+    timezone: &'static TimeZoneInfo,
+    selected: bool,
+    t: &Theme,
+) -> bool {
+    let (_, response) = ui
+        .container(
+            Style::row()
+                .w_fill()
+                .h(30.0)
+                .px(8.0)
+                .gap(10.0)
+                .items_center()
+                .rounded(6.0),
+        )
+        .hover(move |s| s.bg(t.muted))
+        .children_with_response(|ui| {
+            ui.container(
+                Style::row()
+                    .size(16.0, 16.0)
+                    .items_center()
+                    .justify_center()
+                    .rounded(4.0)
+                    .border(1.0, if selected { t.accent } else { t.border_strong })
+                    .bg(if selected { t.accent } else { t.accent.alpha(0.0) }),
+            )
+            .children(|ui| {
+                if selected {
+                    ui.icon(IconName::Check)
+                        .size(10.0)
+                        .text_color(t.accent_foreground);
                 }
-            }
-            UiAction::RegenerateUuid => {
-                self.uuid_value = Uuid::new_v4().to_string();
-                self.notice = None;
-                self.refresh();
-            }
-            UiAction::ToggleTimezonePanel => {
-                self.show_timezone = !self.show_timezone;
-            }
-            UiAction::ToggleTimezone(index) => {
-                if let Some(tz) = TIMEZONES.get(index) {
-                    if let Some(position) = self
-                        .selected_timezones
-                        .iter()
-                        .position(|key| *key == tz.key)
+            });
+            ui.text(format!("UTC{} {}", timezone.key, timezone.name))
+                .text_size(12.5)
+                .text_color(if selected { t.foreground } else { t.muted_foreground });
+        });
+    if response.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    response.clicked()
+}
+
+impl Plugin for CodeHelperPlugin {
+    const ID: &'static str = "kite.codehelper";
+    const NAME: &'static str = "编码小助手";
+    /// ABI v1 一个 DLL 只有一个唤起关键字；沿用旧版第一个命令 `timestamp`。
+    /// 其余工具通过插件内标签栏或 `timestamp <旧关键字> <参数>` 命令形式使用。
+    const KEYWORD: &'static str = "timestamp";
+    const DESCRIPTION: &'static str = "时间戳、UUID、哈希、Base64、URL、Unicode、进制转换与 HTML 转义";
+    const VERSION: &'static str = "0.2.0";
+
+    fn new(_host: &HostApi) -> Self {
+        Self {
+            page: Page::Timestamp,
+            input: String::new(),
+            out_type: OutType::Lower,
+            hash_order: hash_order_for(None),
+            uuid_value: Uuid::new_v4().to_string(),
+            show_timezone: false,
+            selected_timezones: Vec::new(),
+            notice: None,
+            last_query: None,
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>, ctx: &mut PluginCtx<'_>) {
+        // 搜索栏（ctx.query()）变化时重新预填；之后在插件输入框里的编辑不会被覆盖。
+        let query = ctx.query();
+        if self.last_query.as_deref() != Some(query) {
+            self.last_query = Some(query.to_owned());
+            self.apply_query(query);
+        }
+
+        let t = ui.theme();
+        let page = self.page;
+        let label_width = label_width_for(page);
+        let mut action: Option<Action> = None;
+
+        // ---- 顶部标签栏：10 个工具 -----------------------------------------
+        ui.container(Style::row().w_fill().gap(2.0).items_center())
+            .children(|ui| {
+                for item in Page::ALL {
+                    let active = item == page;
+                    let (_, response) = ui
+                        .container(
+                            Style::row()
+                                .h(TAB_HEIGHT)
+                                .px(9.0)
+                                .items_center()
+                                .justify_center()
+                                .rounded(6.0)
+                                .border(
+                                    1.0,
+                                    if active {
+                                        t.accent.alpha(0.42)
+                                    } else {
+                                        t.accent.alpha(0.0)
+                                    },
+                                )
+                                .bg(if active {
+                                    t.accent.alpha(0.15)
+                                } else {
+                                    t.accent.alpha(0.0)
+                                }),
+                        )
+                        .hover(move |s| if active { s } else { s.bg(t.muted) })
+                        .children_with_response(|ui| {
+                            ui.text(item.title())
+                                .text_size(11.5)
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    t.accent
+                                } else {
+                                    t.muted_foreground
+                                });
+                        });
+                    if response.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if response.clicked() && !active {
+                        action = Some(Action::Page(item));
+                    }
+                }
+            });
+        ui.separator();
+
+        // ---- 输入框与工具条 -------------------------------------------------
+        ui.container(Style::row().w_fill().gap(8.0).items_center())
+            .children(|ui| {
+                if page.has_input() {
+                    let mut input = ui
+                        .text_input(&mut self.input)
+                        .placeholder(page.placeholder())
+                        .autofocus()
+                        .w_fill();
+                    if page.is_mono() {
+                        input = input.mono();
+                    }
+                    let response = input.response();
+                    if response.changed() {
+                        self.notice = None;
+                    }
+                    match page {
+                        Page::Hash | Page::Unicode => {
+                            let changed = ui.segmented(&mut self.out_type).small().children(|group| {
+                                group.item(OutType::Lower, "小写");
+                                group.item(OutType::Upper, "大写");
+                            });
+                            if changed {
+                                self.notice = None;
+                            }
+                        }
+                        Page::Timestamp => {
+                            let label = if self.show_timezone {
+                                "返回结果"
+                            } else {
+                                "其他时区"
+                            };
+                            if ui
+                                .button(label)
+                                .small()
+                                .outline()
+                                .icon(IconName::Globe)
+                                .clicked()
+                            {
+                                action = Some(Action::ToggleTimezonePanel);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if page == Page::Uuid {
+                    ui.text("随机唯一值（UUID v4）")
+                        .text_size(12.5)
+                        .text_color(t.muted_foreground);
+                    ui.spacer();
+                    if ui
+                        .button("重新生成")
+                        .small()
+                        .outline()
+                        .icon(IconName::Refresh)
+                        .clicked()
+                    {
+                        action = Some(Action::RegenerateUuid);
+                    }
+                } else {
+                    ui.text("HTML 转义字符对照表")
+                        .text_size(12.5)
+                        .text_color(t.muted_foreground);
+                }
+            });
+
+        // ---- 结果（在输入框绘制之后计算，输入当帧即时生效）-------------------
+        let (outputs, hint) = self.compute_outputs();
+        let truncated = outputs
+            .iter()
+            .any(|card| card.value.chars().count() > DISPLAY_LIMIT);
+
+        if page == Page::Timestamp && self.show_timezone {
+            ui.scroll()
+                .w_fill()
+                .h_fill()
+                .gap(2.0)
+                .scrollbar_gutter()
+                .children(|ui| {
+                    ui.container(Style::column().w_fill().px(6.0).pb(2.0))
+                        .children(|ui| {
+                            ui.text("其他时区（勾选后在结果中显示对应时间）")
+                                .text_size(11.5)
+                                .text_color(t.muted_foreground);
+                        });
+                    for timezone in TIMEZONES.iter() {
+                        let selected = self
+                            .selected_timezones
+                            .iter()
+                            .any(|key| *key == timezone.key);
+                        if timezone_row(ui, timezone, selected, &t) {
+                            action = Some(Action::ToggleTimezone(timezone.key));
+                        }
+                    }
+                });
+        } else if outputs.is_empty() {
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .h_fill()
+                    .items_center()
+                    .justify_center()
+                    .px(16.0),
+            )
+            .children(|ui| {
+                ui.text(hint.unwrap_or_default())
+                    .text_size(12.5)
+                    .text_color(t.muted_foreground)
+                    .text_align(cpui::Align::Center);
+            });
+        } else {
+            ui.scroll()
+                .w_fill()
+                .h_fill()
+                .gap(6.0)
+                .scrollbar_gutter()
+                .children(|ui| {
+                    for card in &outputs {
+                        if card_view(ui, card, label_width, &t) {
+                            action = Some(Action::Copy {
+                                label: card.label.clone(),
+                                value: card.value.clone(),
+                            });
+                        }
+                    }
+                });
+        }
+
+        // ---- 底部状态：复制反馈 / 截断提示 / 默认说明 -------------------------
+        ui.container(Style::row().w_fill().h(18.0).items_center())
+            .children(|ui| {
+                if let Some(notice) = &self.notice {
+                    ui.text(format!("✓ {notice}"))
+                        .text_size(11.0)
+                        .text_color(t.success);
+                } else if truncated {
+                    ui.text(format!(
+                        "结果超过 {DISPLAY_LIMIT} 字符，已截断显示；点击「复制」仍得到完整内容"
+                    ))
+                    .text_size(11.0)
+                    .text_color(t.warning);
+                } else {
+                    ui.text("内容实时转换 · 点击结果右侧「复制」按钮复制")
+                        .text_size(11.0)
+                        .text_color(t.muted_foreground);
+                }
+            });
+
+        // ---- 应用本帧的点击动作（下一帧重绘时生效）---------------------------
+        if let Some(action) = action {
+            match action {
+                Action::Page(page) => self.switch_page(page),
+                Action::Copy { label, value } => {
+                    if !value.is_empty() {
+                        // 完整内容进入系统剪贴板；宿主会弹出「已复制到剪贴板」提示。
+                        ctx.copy_text(&value);
+                        self.notice = Some(format!("已复制「{label}」"));
+                    }
+                }
+                Action::RegenerateUuid => {
+                    self.uuid_value = Uuid::new_v4().to_string();
+                    self.notice = None;
+                }
+                Action::ToggleTimezonePanel => {
+                    self.show_timezone = !self.show_timezone;
+                    self.notice = None;
+                }
+                Action::ToggleTimezone(key) => {
+                    if let Some(position) = self.selected_timezones.iter().position(|item| *item == key)
                     {
                         self.selected_timezones.remove(position);
                     } else {
-                        self.selected_timezones.push(tz.key);
+                        self.selected_timezones.push(key);
                     }
                     self.notice = None;
-                    self.refresh();
-                }
-            }
-            UiAction::OutType(out_type) => {
-                if self.out_type != out_type {
-                    self.out_type = out_type;
-                    self.notice = None;
-                    self.refresh();
                 }
             }
         }
-        self.host.notify(cx);
-    }
-
-    fn on_input_event(&mut self, kind: u32, text: &str, cx: &mut Context<Self>) {
-        if !self.page.has_input() {
-            return;
-        }
-        match kind {
-            INPUT_TEXT => self.insert_text(text),
-            INPUT_ENTER => return,
-            INPUT_BACKSPACE => self.backspace(),
-            INPUT_DELETE => self.delete_forward(),
-            INPUT_LEFT => self.move_cursor(-1, false),
-            INPUT_RIGHT => self.move_cursor(1, false),
-            INPUT_SELECT_LEFT => self.move_cursor(-1, true),
-            INPUT_SELECT_RIGHT => self.move_cursor(1, true),
-            INPUT_UP => self.move_home(),
-            INPUT_DOWN => self.move_end(),
-            INPUT_HOME => self.move_home(),
-            INPUT_END => self.move_end(),
-            INPUT_SELECT_ALL => self.select_all(),
-            INPUT_PASTE => {
-                if let Some(content) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.insert_text(&content);
-                } else {
-                    return;
-                }
-            }
-            INPUT_COPY => self.copy_selection_or_all(cx),
-            INPUT_CUT => self.cut_selection(cx),
-            _ => return,
-        }
-        self.refresh();
-        self.host.notify(cx);
-    }
-
-    // -----------------------------------------------------------------------
-    // Rendering helpers
-    // -----------------------------------------------------------------------
-
-    fn tab_button(page: Page, active: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id(SharedString::from(format!("ch-tab-{}", page.id())))
-            .flex_none()
-            .h(px(26.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(if active {
-                rgba(0x60A5FA2E)
-            } else {
-                rgba(0x00000000)
-            })
-            .text_size(px(11.5))
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .text_color(if active { accent() } else { text_muted() })
-            .cursor_pointer()
-            .hover(move |style| {
-                if active {
-                    style
-                } else {
-                    style.bg(white(0x0C)).text_color(text_primary())
-                }
-            })
-            .child(page.title())
-            .on_click(
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.on_action(UiAction::Page(page), cx);
-                }),
-            )
-    }
-
-    fn small_button(
-        id: String,
-        label: &'static str,
-        action: UiAction,
-        accented: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id(SharedString::from(id))
-            .flex_none()
-            .h(px(26.))
-            .px(px(10.))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(if accented {
-                rgba(0x60A5FA1F)
-            } else {
-                white(0x08)
-            })
-            .border_1()
-            .border_color(if accented {
-                rgba(0x60A5FA55)
-            } else {
-                white(0x14)
-            })
-            .text_size(px(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if accented { accent() } else { text_muted() })
-            .cursor_pointer()
-            .hover(|style| style.bg(white(0x16)).text_color(text_primary()))
-            .active(|style| style.opacity(0.8))
-            .child(label)
-            .on_click(
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.on_action(action, cx);
-                }),
-            )
-    }
-
-    fn out_type_button(
-        id: &'static str,
-        label: &'static str,
-        value: OutType,
-        current: OutType,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active = value == current;
-        div()
-            .id(SharedString::from(id))
-            .flex_none()
-            .h(px(28.))
-            .px(px(10.))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(if active {
-                rgba(0x60A5FA2E)
-            } else {
-                white(0x06)
-            })
-            .border_1()
-            .border_color(if active {
-                rgba(0x60A5FAAA)
-            } else {
-                white(0x12)
-            })
-            .text_size(px(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if active { accent() } else { text_muted() })
-            .cursor_pointer()
-            .hover(|style| style.bg(white(0x12)))
-            .child(label)
-            .on_click(
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.on_action(UiAction::OutType(value), cx);
-                }),
-            )
-    }
-
-    fn timezone_row(
-        index: usize,
-        timezone: &'static TimeZoneInfo,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let checkbox = div()
-            .flex_none()
-            .w(px(15.))
-            .h(px(15.))
-            .rounded(px(4.))
-            .border_1()
-            .border_color(if selected { accent() } else { white(0x28) })
-            .bg(if selected {
-                accent()
-            } else {
-                rgba(0x00000000)
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(10.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb(0x0B1020))
-            .child(if selected { "✓" } else { "" });
-
-        div()
-            .id(SharedString::from(format!("ch-tz-{index}")))
-            .flex_none()
-            .h(px(32.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .cursor_pointer()
-            .hover(|style| style.bg(white(0x0A)))
-            .child(checkbox)
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(if selected {
-                        text_primary()
-                    } else {
-                        text_muted()
-                    })
-                    .child(format!("UTC{} {}", timezone.key, timezone.name)),
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                this.on_action(UiAction::ToggleTimezone(index), cx);
-            }))
-    }
-
-    fn card_view(index: usize, card: &Card, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_value = !card.value.is_empty();
-        let display_value = if card.value.chars().count() > 10_000 {
-            let truncated: String = card.value.chars().take(10_000).collect();
-            format!("{truncated}......")
-        } else {
-            card.value.clone()
-        };
-
-        let mut row = div()
-            .w_full()
-            .flex_none()
-            .px(px(12.))
-            .py(px(10.))
-            .rounded(px(8.))
-            .bg(white(0x05))
-            .border_1()
-            .border_color(white(0x0F))
-            .flex()
-            .items_start()
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex_none()
-                    .min_w(px(96.))
-                    .max_w(px(200.))
-                    .text_size(px(12.))
-                    .text_color(text_muted())
-                    .child(card.label.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .font_family("Consolas")
-                    .text_size(px(12.5))
-                    .text_color(if has_value { text_primary() } else { text_dim() })
-                    .child(if has_value {
-                        display_value
-                    } else {
-                        "—".to_string()
-                    }),
-            );
-        if has_value {
-            row = row.child(Self::small_button(
-                format!("ch-copy-{index}"),
-                "复制",
-                UiAction::CopyCard(index),
-                true,
-                cx,
-            ));
-        }
-        row
-    }
-
-    /// Single-line text editor view showing a window of the text around the
-    /// cursor, the selection highlight and a caret.
-    fn input_text_view(
-        entity: Entity<Self>,
-        input: &str,
-        cursor: usize,
-        selection: Option<(usize, usize)>,
-        placeholder: &str,
-        mono: bool,
-    ) -> impl IntoElement {
-        let base = div()
-            .flex()
-            .items_center()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .text_size(px(13.5));
-        let base = if mono {
-            base.font_family("Consolas")
-        } else {
-            base
-        };
-
-        let caret = || {
-            div()
-                .flex_none()
-                .w(px(1.5))
-                .h(px(18.))
-                .rounded(px(1.))
-                .bg(accent())
-                .child(CaretProbe {
-                    entity: entity.clone(),
-                })
-        };
-
-        if input.is_empty() {
-            return base
-                .gap(px(2.))
-                .child(caret())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(text_dim())
-                        .child(placeholder.to_string()),
-                );
-        }
-
-        let chars: Vec<char> = input.chars().collect();
-        let total = chars.len();
-        let cursor = cursor.min(input.len());
-        let cursor_char = input[..cursor].chars().count().min(total);
-        let max_chars = if mono { 60 } else { 36 };
-        let mut start = cursor_char.saturating_sub(max_chars * 3 / 4);
-        let mut end = (start + max_chars).min(total);
-        if end == total {
-            start = total.saturating_sub(max_chars);
-        }
-        if end < start {
-            end = start;
-        }
-
-        let selection_chars = selection.map(|(sel_start, sel_end)| {
-            let s = input[..sel_start.min(input.len())].chars().count();
-            let e = input[..sel_end.min(input.len())].chars().count();
-            (s.min(e), s.max(e))
-        });
-
-        let slice = |from: usize, to: usize| -> String {
-            let from = from.min(total);
-            let to = to.min(total);
-            if from >= to {
-                String::new()
-            } else {
-                chars[from..to].iter().collect()
-            }
-        };
-
-        let mut row = base;
-        if start > 0 {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .text_color(text_dim())
-                    .child("…".to_string()),
-            );
-        }
-
-        match selection_chars {
-            Some((sel_start, sel_end)) if sel_end > sel_start && sel_end > start && sel_start < end => {
-                let visible_start = sel_start.max(start);
-                let visible_end = sel_end.min(end);
-                if visible_start > start {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .text_color(text_primary())
-                            .child(slice(start, visible_start)),
-                    );
-                }
-                if cursor_char <= sel_start {
-                    row = row.child(caret());
-                }
-                if visible_end > visible_start {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .rounded(px(2.))
-                            .bg(rgba(0x60A5FA55))
-                            .text_color(text_primary())
-                            .child(slice(visible_start, visible_end)),
-                    );
-                }
-                if cursor_char > sel_start {
-                    row = row.child(caret());
-                }
-                if end > visible_end {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .text_color(text_primary())
-                            .child(slice(visible_end, end)),
-                    );
-                }
-            }
-            _ => {
-                let display_cursor = cursor_char.clamp(start, end);
-                if display_cursor > start {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .text_color(text_primary())
-                            .child(slice(start, display_cursor)),
-                    );
-                }
-                row = row.child(caret());
-                if end > display_cursor {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .text_color(text_primary())
-                            .child(slice(display_cursor, end)),
-                    );
-                }
-            }
-        }
-
-        if end < total {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .text_color(text_dim())
-                    .child("…".to_string()),
-            );
-        }
-        row
-    }
-
-    fn render_timezone_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("ch-tz-list")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .pb(px(6.))
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(8.))
-                    .pb(px(6.))
-                    .text_size(px(11.5))
-                    .text_color(text_dim())
-                    .child("其他时区（勾选后在结果中显示对应时间）"),
-            );
-        for (index, timezone) in TIMEZONES.iter().enumerate() {
-            let selected = self.selected_timezones.contains(&timezone.key);
-            list = list.child(Self::timezone_row(index, timezone, selected, cx));
-        }
-        list
     }
 }
 
-impl Extension for CodeHelperExtension {
-    fn new(_cx: &mut Context<Self>, host: &ExtensionHost) -> Self {
-        let keyword = host.keyword().to_string();
-        let (page, hash_algorithm) = Page::from_keyword(&keyword);
-        let args = host.args().trim().to_string();
-
-        let mut input = String::new();
-        let mut uuid_value = String::new();
-        match page {
-            Page::Timestamp => {
-                if args.is_empty() {
-                    input = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                } else {
-                    input = args;
-                }
-            }
-            Page::Uuid => {
-                uuid_value = Uuid::new_v4().to_string();
-            }
-            Page::HtmlEscape => {}
-            _ => {
-                input = args;
-            }
-        }
-        let cursor = input.len();
-
-        let mut extension = Self {
-            host: host.clone(),
-            page,
-            input,
-            cursor,
-            sel_anchor: None,
-            notice: None,
-            outputs: Vec::new(),
-            hint: None,
-            out_type: page.default_out_type(),
-            hash_order: hash_order_for(hash_algorithm),
-            uuid_value,
-            show_timezone: false,
-            selected_timezones: Vec::new(),
-            caret_bounds: None,
-        };
-        extension.refresh();
-        extension
-    }
-
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = self.page;
-
-        // ---- Tab strip -----------------------------------------------------
-        let mut tabs = div()
-            .h(px(38.))
-            .w_full()
-            .flex_none()
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .overflow_hidden()
-            .border_b_1()
-            .border_color(white(0x0C));
-        for item in Page::ALL {
-            tabs = tabs.child(Self::tab_button(item, item == page, cx));
-        }
-
-        // ---- Input / action row -------------------------------------------
-        let row = if page.has_input() {
-            let input_box = div()
-                .id("ch-input")
-                .flex_1()
-                .min_w(px(0.))
-                .h(px(38.))
-                .px(px(12.))
-                .rounded(px(8.))
-                .bg(rgb(0x14171F))
-                .border_1()
-                .border_color(rgba(0x60A5FA66))
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .cursor_text()
-                .child(Self::input_text_view(
-                    cx.entity(),
-                    &self.input,
-                    self.cursor,
-                    self.selection(),
-                    page.placeholder(),
-                    page.is_mono(),
-                ));
-
-            let mut row = div()
-                .h(px(52.))
-                .w_full()
-                .flex_none()
-                .px(px(14.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(input_box);
-            match page {
-                Page::Hash | Page::Unicode => {
-                    row = row
-                        .child(Self::out_type_button(
-                            "ch-case-lower",
-                            "小写",
-                            OutType::Lower,
-                            self.out_type,
-                            cx,
-                        ))
-                        .child(Self::out_type_button(
-                            "ch-case-upper",
-                            "大写",
-                            OutType::Upper,
-                            self.out_type,
-                            cx,
-                        ));
-                }
-                Page::Timestamp => {
-                    let label = if self.show_timezone {
-                        "返回结果"
-                    } else {
-                        "其他时区"
-                    };
-                    row = row.child(Self::small_button(
-                        "ch-tz-toggle".to_string(),
-                        label,
-                        UiAction::ToggleTimezonePanel,
-                        false,
-                        cx,
-                    ));
-                }
-                _ => {}
-            }
-            row
-        } else if page == Page::Uuid {
-            div()
-                .h(px(52.))
-                .w_full()
-                .flex_none()
-                .px(px(14.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(12.5))
-                        .text_color(text_muted())
-                        .child("随机唯一值（UUID v4）"),
-                )
-                .child(Self::small_button(
-                    "ch-uuid-refresh".to_string(),
-                    "重新生成",
-                    UiAction::RegenerateUuid,
-                    false,
-                    cx,
-                ))
-        } else {
-            div()
-                .h(px(44.))
-                .w_full()
-                .flex_none()
-                .px(px(14.))
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(text_muted())
-                        .child("HTML 转义字符对照表"),
-                )
-        };
-
-        // ---- Body ----------------------------------------------------------
-        let body = if page == Page::Timestamp && self.show_timezone {
-            self.render_timezone_panel(cx).into_any_element()
-        } else if self.outputs.is_empty() {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(16.))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(text_dim())
-                        .text_center()
-                        .child(self.hint.clone().unwrap_or_default()),
-                )
-                .into_any_element()
-        } else {
-            let mut list = div()
-                .id("ch-results")
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .pb(px(6.));
-            let outputs = self.outputs.clone();
-            for (index, card) in outputs.iter().enumerate() {
-                list = list.child(Self::card_view(index, card, cx));
-            }
-            list.into_any_element()
-        };
-
-        let body_wrapper = div()
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .px(px(14.))
-            .pb(px(2.))
-            .flex()
-            .flex_col()
-            .child(body);
-
-        // ---- Footer: copy notices -----------------------------------------
-        let footer_inner = match &self.notice {
-            Some(notice) => div()
-                .text_size(px(11.))
-                .text_color(success())
-                .child(format!("✓ {notice}")),
-            None => div()
-                .text_size(px(11.))
-                .text_color(text_dim())
-                .child("内容实时转换 · 点击结果右侧“复制”按钮复制"),
-        };
-        let footer = div()
-            .h(px(26.))
-            .w_full()
-            .flex_none()
-            .px(px(18.))
-            .pb(px(4.))
-            .flex()
-            .items_center()
-            .child(footer_inner);
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x10131A))
-            .child(tabs)
-            .child(row)
-            .child(body_wrapper)
-            .child(footer)
-    }
-}
-
-export_extension! {
-    extension: CodeHelperExtension,
-    id: "kite.codehelper",
-    name: "编码小助手",
-    version: "0.1.2",
-    author: "Kite",
-    description: "时间转换、base64编解码、URL编解码、哈希加密、Unicode、UUID、进制转换、HTML转义",
-    icon: "icons/terminal.svg",
-    accent: SKY,
-    commands: [
-        {
-            keyword: "timestamp",
-            keywords: "date,unixtime,时间戳,时间转换,时间格式,日期转换,时间",
-            title: "时间戳转换",
-            subtitle: "时间戳、日期与多时区时间互转",
-            icon: "icons/clock.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "uuid",
-            keywords: "guid,uuid生成,guid生成,随机唯一值,唯一值,uuid生成器",
-            title: "UUID 生成",
-            subtitle: "随机唯一值 UUID / GUID 生成与格式转换",
-            icon: "icons/key.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "md5",
-            keywords: "md5加密,md5哈希,md5sum",
-            title: "MD5 哈希",
-            subtitle: "计算 MD5 与 SHA 系列哈希值",
-            icon: "icons/shield.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "sha1",
-            keywords: "sha1加密,sha1哈希,sha-1",
-            title: "SHA1 哈希",
-            subtitle: "计算 SHA1 与其它哈希值",
-            icon: "icons/shield.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "sha224",
-            keywords: "sha224加密,sha224哈希",
-            title: "SHA224 哈希",
-            subtitle: "计算 SHA224 与其它哈希值",
-            icon: "icons/shield.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "sha256",
-            keywords: "sha256加密,sha256哈希",
-            title: "SHA256 哈希",
-            subtitle: "计算 SHA256 与其它哈希值",
-            icon: "icons/shield.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "sha384",
-            keywords: "sha384加密,sha384哈希",
-            title: "SHA384 哈希",
-            subtitle: "计算 SHA384 与其它哈希值",
-            icon: "icons/shield.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "sha512",
-            keywords: "sha512加密,sha512哈希",
-            title: "SHA512 哈希",
-            subtitle: "计算 SHA512 与其它哈希值",
-            icon: "icons/shield.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "hash",
-            keywords: "哈希,哈希加密,哈希计算,摘要",
-            title: "哈希计算",
-            subtitle: "MD5、SHA1、SHA224、SHA256、SHA384、SHA512",
-            icon: "icons/shield.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "base64encode",
-            keywords: "base64,base64编码,base64encode,b64encode,btoa",
-            title: "Base64 编码",
-            subtitle: "字符串 Base64 编码",
-            icon: "icons/code.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "base64decode",
-            keywords: "base64解码,base64decode,b64decode,atob",
-            title: "Base64 解码",
-            subtitle: "Base64 字符串解码",
-            icon: "icons/code.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "urlencode",
-            keywords: "url编码,urlencode,url转码",
-            title: "URL 编码",
-            subtitle: "字符串 URL（UTF-8 百分号）编码",
-            icon: "icons/link.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "urldecode",
-            keywords: "url解码,urldecode,url解码转换",
-            title: "URL 解码",
-            subtitle: "URL 百分号编码解码",
-            icon: "icons/link.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "unicode",
-            keywords: "万国码,unicode编码,unicode转换,unicode编码转换,unicode编解码",
-            title: "Unicode 编码转换",
-            subtitle: "字符与码位、UTF-8、UTF-16、HTML 实体互转",
-            icon: "icons/text.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "hex",
-            keywords: "进制转换,十六进制,hex,二进制转换,hex转换,hexconvert",
-            title: "进制转换",
-            subtitle: "2 / 8 / 10 / 16 / 32 进制互转",
-            icon: "icons/cpu.svg",
-            accent: SKY,
-        },
-        {
-            keyword: "htmlescape",
-            keywords: "html转义,html转义字符,html实体,htmlescape",
-            title: "HTML 转义字符",
-            subtitle: "常用 HTML 转义字符对照",
-            icon: "icons/globe.svg",
-            accent: SKY,
-        },
-    ],
-}
-
-// ---------------------------------------------------------------------------
-// Keyboard / text input bridge
-// ---------------------------------------------------------------------------
-//
-// The launcher invokes `kite_extension_input_v1` on the instance pointer it
-// received from `HostView` whenever the extension is open. The macro-generated
-// `__KiteInstance` (from `export_extension!` above) owns the extension entity,
-// which lets this shim update it without changing the published SDK ABI.
-
-#[unsafe(no_mangle)]
-pub extern "C" fn kite_extension_input_v1(
-    instance: *mut std::ffi::c_void,
-    kind: u32,
-    text_ptr: *const u8,
-    text_len: usize,
-    cx: &mut App,
-) {
-    if instance.is_null() {
-        return;
-    }
-    let text = if text_ptr.is_null() || text_len == 0 {
-        String::new()
-    } else {
-        // SAFETY: the launcher passes a pointer to a UTF-8 string that lives
-        // for the duration of this call.
-        let bytes = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    // SAFETY: the instance pointer is created by `__kite_create` and stays
-    // valid while the host view is alive.
-    let instance = unsafe { &*(instance as *const __KiteInstance) };
-    let host = instance._host.clone();
-    instance.entity.update(cx, |ext, cx| {
-        ext.on_input_event(kind, &text, cx);
-    });
-    host.notify(cx);
-}
-
-/// Report the caret rectangle (window logical pixels) to the launcher so the
-/// IME candidate window is shown next to it. Returns false when unknown.
-#[unsafe(no_mangle)]
-pub extern "C" fn kite_extension_caret_v1(
-    instance: *mut std::ffi::c_void,
-    cx: &mut App,
-    out: *mut [f32; 4],
-) -> bool {
-    if instance.is_null() || out.is_null() {
-        return false;
-    }
-    // SAFETY: the instance pointer is created by `__kite_create` and stays
-    // valid while the host view is alive; `out` is a valid 4-float buffer.
-    let instance = unsafe { &*(instance as *const __KiteInstance) };
-    let rect = instance.entity.read(cx).caret_bounds;
-    match rect {
-        Some(rect) => {
-            unsafe { *out = rect };
-            true
-        }
-        None => false,
-    }
-}
+export_plugin!(CodeHelperPlugin);
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -2346,6 +1559,24 @@ pub extern "C" fn kite_extension_caret_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_host() -> HostApi {
+        HostApi {
+            abi_version: kite_sdk::ABI_VERSION,
+            cpui_version: kite_sdk::FfiStr::empty(),
+            host: std::ptr::null_mut(),
+            copy_text: None,
+            open_url: None,
+            notify: None,
+            set_query: None,
+            close: None,
+            hide: None,
+        }
+    }
+
+    fn test_plugin() -> CodeHelperPlugin {
+        CodeHelperPlugin::new(&test_host())
+    }
 
     #[test]
     fn hashes_match_known_vectors() {
@@ -2410,10 +1641,7 @@ mod tests {
             encode_uri_component("a b+c/d?e=f&g=你好"),
             "a%20b%2Bc%2Fd%3Fe%3Df%26g%3D%E4%BD%A0%E5%A5%BD"
         );
-        assert_eq!(
-            encode_uri_component("-_.!~*'()"),
-            "-_.!~*'()"
-        );
+        assert_eq!(encode_uri_component("-_.!~*'()"), "-_.!~*'()");
         assert_eq!(
             decode_uri_component("a%20b%2Bc%2Fd%3Fe%3Df%26g%3D%E4%BD%A0%E5%A5%BD").unwrap(),
             "a b+c/d?e=f&g=你好"
@@ -2540,19 +1768,148 @@ mod tests {
     }
 
     #[test]
-    fn keyword_routing() {
-        assert_eq!(Page::from_keyword("timestamp").0, Page::Timestamp);
-        assert_eq!(Page::from_keyword("uuid").0, Page::Uuid);
-        assert_eq!(Page::from_keyword("md5"), (Page::Hash, Some("md5")));
-        assert_eq!(Page::from_keyword("sha256"), (Page::Hash, Some("sha256")));
-        assert_eq!(Page::from_keyword("hash"), (Page::Hash, None));
-        assert_eq!(Page::from_keyword("base64encode").0, Page::Base64Encode);
-        assert_eq!(Page::from_keyword("base64decode").0, Page::Base64Decode);
-        assert_eq!(Page::from_keyword("urlencode").0, Page::UrlEncode);
-        assert_eq!(Page::from_keyword("urldecode").0, Page::UrlDecode);
-        assert_eq!(Page::from_keyword("unicode").0, Page::Unicode);
-        assert_eq!(Page::from_keyword("hex").0, Page::Hex);
-        assert_eq!(Page::from_keyword("htmlescape").0, Page::HtmlEscape);
-        assert_eq!(Page::from_keyword("编码小助手").0, Page::Timestamp);
+    fn command_routing() {
+        assert_eq!(Page::from_command("timestamp"), Some((Page::Timestamp, None)));
+        assert_eq!(Page::from_command("date"), Some((Page::Timestamp, None)));
+        assert_eq!(Page::from_command("uuid"), Some((Page::Uuid, None)));
+        assert_eq!(Page::from_command("md5"), Some((Page::Hash, Some("md5"))));
+        assert_eq!(Page::from_command("SHA256"), Some((Page::Hash, Some("sha256"))));
+        assert_eq!(Page::from_command("hash"), Some((Page::Hash, None)));
+        assert_eq!(Page::from_command("base64encode"), Some((Page::Base64Encode, None)));
+        assert_eq!(Page::from_command("base64decode"), Some((Page::Base64Decode, None)));
+        assert_eq!(Page::from_command("urlencode"), Some((Page::UrlEncode, None)));
+        assert_eq!(Page::from_command("urldecode"), Some((Page::UrlDecode, None)));
+        assert_eq!(Page::from_command("url解码转换"), Some((Page::UrlDecode, None)));
+        assert_eq!(Page::from_command("unicode"), Some((Page::Unicode, None)));
+        assert_eq!(Page::from_command("hex"), Some((Page::Hex, None)));
+        assert_eq!(Page::from_command("htmlescape"), Some((Page::HtmlEscape, None)));
+        // ABI v1 下这些旧关键字不再直接唤起插件；不认识的词按当前工具的原始输入处理。
+        assert_eq!(Page::from_command("编码小助手"), None);
+        assert_eq!(Page::from_command("hello"), None);
+    }
+
+    #[test]
+    fn query_parsing_supports_old_keyword_commands() {
+        assert_eq!(parse_query(""), QueryIntent::Empty);
+        assert_eq!(parse_query("   "), QueryIntent::Empty);
+        assert_eq!(
+            parse_query("md5 hello"),
+            QueryIntent::Command {
+                page: Page::Hash,
+                algorithm: Some("md5"),
+                rest: "hello"
+            }
+        );
+        assert_eq!(
+            parse_query("MD5   hello world "),
+            QueryIntent::Command {
+                page: Page::Hash,
+                algorithm: Some("md5"),
+                rest: "hello world"
+            }
+        );
+        assert_eq!(
+            parse_query("sha256"),
+            QueryIntent::Command {
+                page: Page::Hash,
+                algorithm: Some("sha256"),
+                rest: ""
+            }
+        );
+        assert_eq!(
+            parse_query("base64decode SGVsbG8="),
+            QueryIntent::Command {
+                page: Page::Base64Decode,
+                algorithm: None,
+                rest: "SGVsbG8="
+            }
+        );
+        assert_eq!(
+            parse_query("timestamp 1700000000"),
+            QueryIntent::Command {
+                page: Page::Timestamp,
+                algorithm: None,
+                rest: "1700000000"
+            }
+        );
+        assert_eq!(parse_query("hello world"), QueryIntent::Raw("hello world"));
+        assert_eq!(parse_query("1700000000"), QueryIntent::Raw("1700000000"));
+    }
+
+    #[test]
+    fn query_prefill_drives_plugin_state() {
+        // 旧关键字形式：切换到对应工具并带入剩余参数。
+        let mut plugin = test_plugin();
+        plugin.apply_query("md5 hello");
+        assert_eq!(plugin.page, Page::Hash);
+        assert_eq!(plugin.hash_order[0], "md5");
+        assert_eq!(plugin.input, "hello");
+        let (cards, hint) = plugin.compute_outputs();
+        assert!(hint.is_none());
+        assert_eq!(cards.len(), 6);
+        assert_eq!(cards[0].label, "MD5");
+        assert_eq!(cards[0].value, "5d41402abc4b2a76b9719d911017c592");
+
+        let mut plugin = test_plugin();
+        plugin.apply_query("base64decode SGVsbG8=");
+        assert_eq!(plugin.page, Page::Base64Decode);
+        assert_eq!(plugin.input, "SGVsbG8=");
+        assert_eq!(plugin.compute_outputs().0[0].value, "Hello");
+
+        // 空参数：时间戳页填入当前时间，可直接得到结果。
+        let mut plugin = test_plugin();
+        plugin.apply_query("");
+        assert_eq!(plugin.page, Page::Timestamp);
+        assert!(parse_time_input(&plugin.input).is_some());
+        assert_eq!(plugin.compute_outputs().0.len(), 5);
+
+        // 裸参数：初始页是时间戳，整段文本就是输入。
+        let mut plugin = test_plugin();
+        plugin.apply_query("1700000000");
+        assert_eq!(plugin.page, Page::Timestamp);
+        assert_eq!(plugin.input, "1700000000");
+        assert_eq!(plugin.compute_outputs().0[2].value, "1700000000");
+
+        // 先在插件内切到 URL 编码，再从搜索栏输入裸参数：保持在当前工具。
+        let mut plugin = test_plugin();
+        plugin.switch_page(Page::UrlEncode);
+        plugin.apply_query("a b");
+        assert_eq!(plugin.page, Page::UrlEncode);
+        assert_eq!(plugin.input, "a b");
+        assert_eq!(plugin.compute_outputs().0[0].value, "a%20b");
+
+        // 标签切换会重置输入；UUID 页每次进入都会换一个新的 v4。
+        let mut plugin = test_plugin();
+        plugin.switch_page(Page::Uuid);
+        let first = plugin.uuid_value.clone();
+        assert_eq!(plugin.page, Page::Uuid);
+        assert_eq!(plugin.uuid_value.len(), 36);
+        plugin.switch_page(Page::Uuid);
+        assert_eq!(plugin.uuid_value, first);
+        plugin.switch_page(Page::Hash);
+        assert!(plugin.input.is_empty());
+        assert_eq!(plugin.hash_order[0], "md5");
+        plugin.switch_page(Page::Uuid);
+        assert_ne!(plugin.uuid_value, first);
+    }
+
+    #[test]
+    fn long_values_are_truncated_for_display_only() {
+        let exact = "a".repeat(DISPLAY_LIMIT);
+        assert_eq!(display_value(&exact).as_ref(), exact.as_str());
+
+        let long = "a".repeat(DISPLAY_LIMIT + 1);
+        let shown = display_value(&long);
+        assert_eq!(shown.chars().count(), DISPLAY_LIMIT + 6);
+        assert!(shown.ends_with("......"));
+        // 卡片保存的仍是完整结果，复制按钮使用完整内容。
+        let card = Card::new("结果", long.clone());
+        assert_eq!(card.value, long);
+
+        // 按字符而不是字节截断，多字节字符不会被截坏。
+        let wide = "你".repeat(DISPLAY_LIMIT + 1);
+        let shown = display_value(&wide);
+        assert_eq!(shown.chars().count(), DISPLAY_LIMIT + 6);
+        assert!(shown.starts_with("你"));
     }
 }
