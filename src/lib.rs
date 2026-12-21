@@ -22,7 +22,7 @@ use std::borrow::Cow;
 
 use base64::Engine as _;
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use cpui::{CursorIcon, FontWeight, IconName, Style, Theme, Ui};
+use cpui::{Color, CursorIcon, Font, FontWeight, Response, Style, Theme, Ui};
 use kite_sdk::{HostApi, Plugin, PluginCtx, export_plugin};
 use md5::Digest as _;
 use uuid::Uuid;
@@ -30,13 +30,84 @@ use uuid::Uuid;
 /// 结果超过这个字符数时只截断显示，复制仍使用完整内容（与旧版 / uTools 行为一致）。
 const DISPLAY_LIMIT: usize = 10_000;
 
-/// 每个标签的固定高度，以及结果卡片的圆角、标签列宽等界面常量。
-const TAB_HEIGHT: f32 = 28.0;
+// ---------------------------------------------------------------------------
+// 旧版 GPUI 界面的尺寸（尽量逐项沿用，单位：逻辑像素）
+// ---------------------------------------------------------------------------
+//
+// 旧版根节点的内边距是：标签栏 10、输入行 14、结果区 14、底部提示 18；标签 26px 高、
+// 输入框 38px 高、卡片上下 10px / 左右 12px、行距 8px、结果卡片内列距 10px、按钮 26px 高。
+//
+// 宿主 CPUI 的插件页面已经给出一层 12px 内边距的圆角面板；本扩展在 `ui()` 里用等量的
+// 负外边距把根节点拉回面板内沿（恢复旧版的通栏底色与分隔线）。根节点比旧版宽 4px
+// （756 vs 752），因此下面的内边距是旧版数值 +2px，让 780px 宽预览里标签、输入框、
+// 卡片、底部提示与旧截图落在同一列（x = 24 / 28 / 28 / 32）。
+const HOST_PANEL_PAD: f32 = 12.0;
+
+const TAB_STRIP_HEIGHT: f32 = 38.0;
+const TAB_STRIP_PAD_X: f32 = 12.0;
+const TAB_GAP: f32 = 2.0;
+const TAB_HEIGHT: f32 = 26.0;
+const TAB_PAD_X: f32 = 8.0;
+const TAB_RADIUS: f32 = 6.0;
+const TAB_FONT: f32 = 11.5;
+/// CPUI 的 UI 字体在 11.5px 下比旧版 GPUI 的度量略窄（10 个标签合计窄约 10px）。
+/// 补 0.2px 字距后，整行标签的起点 / 终点（24 → 663）与旧截图一致。
+const TAB_TRACKING: f32 = 0.2;
+
+const ROW_HEIGHT: f32 = 52.0;
+const ROW_PAD_X: f32 = 16.0;
+const ROW_GAP: f32 = 8.0;
+const INPUT_HEIGHT: f32 = 38.0;
+/// 旧版输入框文字从 x=42 开始（边框 1 + 内边距 12 + 字形左侧留白 1–2）；CPUI 的字形没有
+/// 左侧留白，所以用 14px 内边距把文字起点也对齐到 x=42（输入框本身仍是 28..675）。
+const INPUT_PAD_X: f32 = 14.0;
+const INPUT_RADIUS: f32 = 8.0;
+
+const BODY_PAD_X: f32 = 16.0;
 const CARD_RADIUS: f32 = 8.0;
-const CARD_GAP: f32 = 10.0;
-const CARD_PAD_X: f32 = 10.0;
-/// 「复制」按钮的固定宽度（图标 + 文字），用于给结果值算出精确的换行宽度。
-const COPY_BUTTON_WIDTH: f32 = 68.0;
+/// 相邻结果卡片之间的垂直间距（旧版列表 `gap(px(8.))`）。
+const CARD_SPACING: f32 = 8.0;
+const CARD_PAD_X: f32 = 12.0;
+/// 旧版卡片是 `py(10) + border_1`（content-box），总高 48px；CPUI 的边框画在盒内，
+/// 所以这里取 11px，卡片总高同样是 11 + 26 + 11 = 48px。
+const CARD_PAD_Y: f32 = 11.0;
+/// 卡片里标签 / 结果值 / 复制按钮之间的水平间距（旧版 `.gap(px(10.))`）。
+const CARD_INNER_GAP: f32 = 10.0;
+/// 旧版标签列是 `flex_none + min_w(96) + max_w(200)`：按文字宽度自适应，夹在 96–200 之间。
+const CARD_LABEL_MIN: f32 = 96.0;
+const CARD_LABEL_MAX: f32 = 200.0;
+/// CPUI 的 UI 字体在 12px 下比旧版 GPUI 的度量窄约 3.5%（旧截图里第一张时间戳卡片
+/// 的标签列是 173px，CPUI 直接量出来是 167px）。按比例放大后再夹到 96–200，让旧版
+/// 里自适应到 173 / 200 的标签列仍把值列放在 x=223 / x=250。
+const CARD_LABEL_SCALE: f32 = 1.035;
+const CARD_LABEL_FONT: f32 = 12.0;
+const CARD_VALUE_FONT: f32 = 12.5;
+/// 旧版结果值用 Consolas 12.5（约 6.84px/字符）；CPUI 默认等宽字体同字号约 7.32px/字符，
+/// 长哈希会提前换行。补 -0.47px 字距后，19 字符的时间与 32 字符的 MD5 宽度都和旧截图一致。
+const CARD_VALUE_TRACKING: f32 = -0.47;
+/// CPUI 的文本行盒把字形画得比旧版 GPUI 靠上约 2–3px；给标签 / 结果值补一点上内边距，
+/// 让文字在卡片里的垂直位置与旧截图一致（且不移动右侧「复制」按钮的顶部）。
+const CARD_LABEL_PAD_TOP: f32 = 2.0;
+const CARD_VALUE_PAD_TOP: f32 = 3.0;
+
+const BUTTON_HEIGHT: f32 = 26.0;
+const BUTTON_PAD_X: f32 = 10.0;
+const BUTTON_RADIUS: f32 = 6.0;
+const BUTTON_FONT: f32 = 11.5;
+/// 结果卡片右侧「复制」按钮的宽度（「复制」2 字 ≈ 23 + px10×2 + 1px 边框×2 = 45），
+/// 用于给结果值算出精确的换行宽度。
+const COPY_BUTTON_WIDTH: f32 = 45.0;
+/// 旧版「其他时区 / 返回结果 / 重新生成」都是 4 个汉字，自然宽度 46 + px10×2 + 边框 ≈ 68。
+/// 固定成旧版的 68px，输入框宽度（648px）与按钮右缘才能和旧截图完全一致。
+const ACTION_BUTTON_WIDTH: f32 = 68.0;
+/// 旧版「小写 / 大写」按钮的高度（26px 的「复制」按钮为 26，这一组为 28）。
+const OUT_BUTTON_HEIGHT: f32 = 28.0;
+/// 「小写 / 大写」两个字的自然宽度约 23 + px10×2 + 边框 ≈ 45（与「复制」按钮同宽）。
+const OUT_BUTTON_WIDTH: f32 = 45.0;
+
+const FOOTER_HEIGHT: f32 = 26.0;
+const FOOTER_PAD_X: f32 = 20.0;
+const FOOTER_FONT: f32 = 11.0;
 
 // ---------------------------------------------------------------------------
 // Pages, cards and timezone table
@@ -1161,12 +1232,291 @@ impl CodeHelperPlugin {
 }
 
 // ---------------------------------------------------------------------------
-// CPUI views
+// Palette: 旧版 GPUI 配色（深色）与语义一致的浅色配色
 // ---------------------------------------------------------------------------
 
-/// 结果卡片：左侧标签、中间等宽结果值（可选中）、右侧「复制」按钮。
+/// 旧版 GPUI 的配色是写死的深色主题：`SKY = 0x60A5FA`、`#10131A` 面板底、
+/// `#8D96AD` 弱化文字、`#5F6880` 提示文字。深色模式逐项沿用旧版源码 / 旧截图里的颜色；
+/// 浅色模式给出一组语义相同、对比度足够的浅色值，保证宿主切到浅色主题后仍然可读。
+struct Palette {
+    panel: Color,
+    divider: Color,
+    text: Color,
+    muted: Color,
+    dim: Color,
+    accent: Color,
+    success: Color,
+    warning: Color,
+    /// 选中标签的蓝色 tint chip 底色。
+    tab_active_bg: Color,
+    tab_hover_bg: Color,
+    input_bg: Color,
+    input_border: Color,
+    card_bg: Color,
+    card_border: Color,
+    /// 结果卡片里的「复制」按钮：蓝描边 + 淡蓝底 + 蓝字。
+    copy_bg: Color,
+    copy_border: Color,
+    /// 「其他时区」「重新生成」等中性操作按钮。
+    control_bg: Color,
+    control_border: Color,
+    hover_bg: Color,
+    /// 小写 / 大写切换按钮。
+    out_active_bg: Color,
+    out_active_border: Color,
+    out_idle_bg: Color,
+    out_idle_border: Color,
+    out_hover_bg: Color,
+    /// 时区列表：悬停行底色、未选中复选框描边、勾选标记颜色。
+    tz_hover_bg: Color,
+    checkbox_border: Color,
+    checkmark: Color,
+}
+
+impl Palette {
+    fn for_theme(theme: &Theme) -> Self {
+        if theme.is_dark() {
+            // 深色：逐项对齐旧版 GPUI 的实测颜色（SKY=#60A5FA，底 #10131A）。
+            Self {
+                panel: Color::hex(0x10131A),
+                divider: Color::hex(0x1B1E25),
+                text: Color::hex(0xE6EAF2),
+                muted: Color::hex(0x8D96AD),
+                dim: Color::hex(0x5F6880),
+                accent: Color::hex(0x60A5FA),
+                success: Color::hex(0x34D399),
+                warning: Color::hex(0xFBBF24),
+                tab_active_bg: Color::hex(0x1E2D42),
+                tab_hover_bg: Color::hex(0x1B1E25),
+                input_bg: Color::hex(0x14171F),
+                input_border: Color::hex(0x325077),
+                card_bg: Color::hex(0x15181E),
+                card_border: Color::hex(0x23262B),
+                copy_bg: Color::hex(0x1E2939),
+                copy_border: Color::hex(0x345279),
+                control_bg: Color::hex(0x171A21),
+                control_border: Color::hex(0x292C32),
+                hover_bg: Color::hex(0x25272E),
+                out_active_bg: Color::hex(0x1E2D42),
+                out_active_border: Color::hex(0x4574AF),
+                out_idle_bg: Color::hex(0x16181F),
+                out_idle_border: Color::hex(0x21242A),
+                out_hover_bg: Color::hex(0x21242A),
+                tz_hover_bg: Color::hex(0x191C23),
+                checkbox_border: Color::hex(0x373C46),
+                checkmark: Color::hex(0x0B1020),
+            }
+        } else {
+            // 浅色：沿用宿主的蓝色强调色（theme.accent），其余为白底上的高对比度近似。
+            let accent = theme.accent;
+            Self {
+                panel: Color::hex(0xFFFFFF),
+                divider: Color::hex(0xE7EAF1),
+                text: Color::hex(0x1B2130),
+                muted: Color::hex(0x69748F),
+                dim: Color::hex(0x8A93AA),
+                accent,
+                success: Color::hex(0x18A078),
+                warning: Color::hex(0xC2720A),
+                tab_active_bg: Color::hex(0xE9EDFD),
+                tab_hover_bg: Color::hex(0xF0F2F8),
+                input_bg: Color::hex(0xFFFFFF),
+                input_border: Color::hex(0x9FB0F5),
+                card_bg: Color::hex(0xF8F9FC),
+                card_border: Color::hex(0xE4E8F0),
+                copy_bg: Color::hex(0xEEF2FE),
+                copy_border: Color::hex(0xB4C2F7),
+                control_bg: Color::hex(0xF5F6FA),
+                control_border: Color::hex(0xD8DDE8),
+                hover_bg: Color::hex(0xECEEF4),
+                out_active_bg: Color::hex(0xE9EDFD),
+                out_active_border: Color::hex(0x8EA2F4),
+                out_idle_bg: Color::hex(0xF7F8FB),
+                out_idle_border: Color::hex(0xDDE1EA),
+                out_hover_bg: Color::hex(0xEEF0F5),
+                tz_hover_bg: Color::hex(0xF3F5FA),
+                checkbox_border: Color::hex(0xC9D0DF),
+                checkmark: Color::hex(0xFFFFFF),
+            }
+        }
+    }
+}
+
+/// 全透明色：旧版里未选中的标签 / 复选框 / 按钮用的是 `transparent` 底色。
+fn clear() -> Color {
+    Color::hex(0).alpha(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// CPUI views（复用旧版 GPUI 的尺寸、圆角、颜色与字重）
+// ---------------------------------------------------------------------------
+
+/// 旧版 `tab_button`：26px 高、6px 圆角、左右 8px，选中时是蓝色 tint chip（没有边框），
+/// 未选中是灰字、无底无边框；悬停时未选中标签出现淡色底。
+fn tab_button(ui: &mut Ui<'_>, label: &'static str, active: bool, pal: &Palette) -> Response {
+    let hover_bg = pal.tab_hover_bg;
+    let (_, response) = ui
+        .container(
+            Style::row()
+                .h(TAB_HEIGHT)
+                .px(TAB_PAD_X)
+                .items_center()
+                .justify_center()
+                .rounded(TAB_RADIUS)
+                .bg(if active { pal.tab_active_bg } else { clear() }),
+        )
+        .hover(move |style| if active { style } else { style.bg(hover_bg) })
+        .children_with_response(|ui| {
+            ui.text(label)
+                .text_size(TAB_FONT)
+                .letter_spacing(TAB_TRACKING)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { pal.accent } else { pal.muted });
+        });
+    if response.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    response
+}
+
+/// 旧版 `small_button`：26px 高、6px 圆角、1px 边框、左右 10px、11.5px 中等字重，无图标。
+/// `accented = true` → 蓝描边 + 淡蓝底 + 蓝字（结果卡片的「复制」）；
+/// `accented = false` → 淡白底 + 淡白描边 + 灰字（「其他时区」「重新生成」）。
+fn small_button(
+    ui: &mut Ui<'_>,
+    label: &'static str,
+    accented: bool,
+    width: f32,
+    pal: &Palette,
+) -> Response {
+    let (bg, border, text) = if accented {
+        (pal.copy_bg, pal.copy_border, pal.accent)
+    } else {
+        (pal.control_bg, pal.control_border, pal.muted)
+    };
+    let hover_bg = pal.hover_bg;
+    let (_, response) = ui
+        .container(
+            Style::row()
+                .h(BUTTON_HEIGHT)
+                .w(width)
+                .px(BUTTON_PAD_X)
+                .rounded(BUTTON_RADIUS)
+                .items_center()
+                .justify_center()
+                .bg(bg)
+                .border(1.0, border),
+        )
+        .hover(move |style| style.bg(hover_bg))
+        .active(|style| style.opacity(0.8))
+        .children_with_response(|ui| {
+            ui.text(label)
+                .text_size(BUTTON_FONT)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(text);
+        });
+    if response.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    response
+}
+
+/// 旧版「小写 / 大写」是两个独立的小按钮（28px 高、6px 圆角、1px 边框、左右 10px），
+/// 不是 CPUI 的 segmented 分段控件；选中的那个是蓝色 tint + 蓝字。
+fn out_type_button(ui: &mut Ui<'_>, label: &'static str, active: bool, pal: &Palette) -> Response {
+    let hover_bg = pal.out_hover_bg;
+    let (_, response) = ui
+        .container(
+            Style::row()
+                .h(OUT_BUTTON_HEIGHT)
+                .w(OUT_BUTTON_WIDTH)
+                .px(BUTTON_PAD_X)
+                .rounded(BUTTON_RADIUS)
+                .items_center()
+                .justify_center()
+                .bg(if active {
+                    pal.out_active_bg
+                } else {
+                    pal.out_idle_bg
+                })
+                .border(
+                    1.0,
+                    if active {
+                        pal.out_active_border
+                    } else {
+                        pal.out_idle_border
+                    },
+                ),
+        )
+        .hover(move |style| style.bg(hover_bg))
+        .children_with_response(|ui| {
+            ui.text(label)
+                .text_size(BUTTON_FONT)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active { pal.accent } else { pal.muted });
+        });
+    if response.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    response
+}
+
+/// 旧版的大号单行输入框：38px 高、8px 圆角、`#14171F` 底、`#60A5FA66` 细边、左内边距 12px，
+/// 13.5px 字号（时间戳 / 哈希 / Base64 / URL / 进制页用等宽字体）。
+///
+/// 这里使用 CPUI 的 `unframed` `text_input` 提供光标、选区、IME、撤销重做与复制粘贴，
+/// 外层容器负责画出旧版的输入框框体；点击框内任意位置（包括上下留白）都会聚焦输入框。
+fn input_box(
+    ui: &mut Ui<'_>,
+    value: &mut String,
+    placeholder: &str,
+    mono: bool,
+    pal: &Palette,
+) -> (Response, Response) {
+    let focus_border = pal.accent;
+    let (input_response, box_response) = ui
+        .container(
+            Style::row()
+                .w_fill()
+                .h(INPUT_HEIGHT)
+                .px(INPUT_PAD_X)
+                .rounded(INPUT_RADIUS)
+                .bg(pal.input_bg)
+                .border(1.0, pal.input_border)
+                .items_center(),
+        )
+        .hover(move |style| style.border(1.0, focus_border))
+        .children_with_response(|ui| {
+            let mut input = ui
+                .text_input(value)
+                .placeholder(placeholder)
+                .autofocus()
+                .unframed()
+                .w_fill();
+            if mono {
+                input = input.mono();
+            }
+            input.response()
+        });
+    if box_response.hovered() {
+        ui.set_cursor(CursorIcon::Text);
+    }
+    if box_response.clicked() {
+        ui.focus(&input_response);
+    }
+    (input_response, box_response)
+}
+
+/// 结果卡片：左侧标签、中间等宽结果值（可选中）、右侧蓝描边「复制」按钮。
+///
+/// 完全按旧版 `card_view`：左右 12px / 上下 10px、8px 圆角、8px 行距、10px 列距，
+/// 标签列宽 = 文字自然宽度夹在 96–200px 之间，值用 12.5px 等宽字体，复制按钮 45×26。
 /// 返回 `true` 表示这一帧点击了复制。
-fn card_view(ui: &mut Ui<'_>, card: &Card, label_width: f32, t: &Theme) -> bool {
+fn card_view(ui: &mut Ui<'_>, card: &Card, pal: &Palette) -> bool {
     let has_value = !card.value.is_empty();
     let display = display_value(&card.value);
     let mut copy_clicked = false;
@@ -1175,106 +1525,123 @@ fn card_view(ui: &mut Ui<'_>, card: &Card, label_width: f32, t: &Theme) -> bool 
         Style::row()
             .w_fill()
             .px(CARD_PAD_X)
-            .py(8.0)
-            .gap(CARD_GAP)
+            .py(CARD_PAD_Y)
+            .gap(CARD_INNER_GAP)
             .items_start()
             .rounded(CARD_RADIUS)
-            .bg(t.surface)
-            .border(1.0, t.border),
+            .bg(pal.card_bg)
+            .border(1.0, pal.card_border),
     )
     .children(|ui| {
-        // 给结果值一个确定的宽度，让长串（哈希、Base64 等没有空格的长词）也能在卡片内换行。
-        // 直接 `.w_fill()` 会按文本的最小内容宽度排布，把「复制」按钮挤出卡片。
         let available = ui.available_width();
-        let value_width =
-            (available - label_width - CARD_GAP * 2.0 - COPY_BUTTON_WIDTH).max(96.0);
+        // 旧版标签列：`flex_none().min_w(px(96.)).max_w(px(200.))`，即按文字宽度自适应、
+        // 最短 96、最长 200。这样时间戳页第一张卡片的短标签不会像固定 200px 那样把值推远，
+        // 「…,日期」这类长标签则正好封顶 200，与旧截图里每张卡片值列的起点一致。
+        let label_font = Font::ui(ui.theme().text_size(CARD_LABEL_FONT));
+        let label_width = card_label_width(ui.font_system().measure(label_font, &card.label));
+        // 给结果值一个确定的宽度，让长串（哈希、Base64 等没有空格的长词）也能在卡片内换行，
+        // 不会把右侧「复制」按钮挤出卡片（旧版是 flex_1 + min_w(0)）。
+        let value_width = (available - label_width - CARD_INNER_GAP * 2.0 - COPY_BUTTON_WIDTH).max(96.0);
 
         ui.container(
             Style::column()
                 .w(label_width)
-                .items_start()
-                .pt(1.5),
+                .pt(CARD_LABEL_PAD_TOP)
+                .items_start(),
         )
-        .children(|ui| {
-            ui.text(&card.label)
-                .text_size(12.0)
-                .text_color(t.muted_foreground);
-        });
+            .children(|ui| {
+                ui.text(&card.label)
+                    .text_size(CARD_LABEL_FONT)
+                    .text_color(pal.muted);
+            });
         if has_value {
-            ui.text(display.as_ref())
-                .mono()
-                .text_size(12.0)
-                .text_color(t.foreground)
-                .w(value_width)
-                .selectable();
-            if ui
-                .button("复制")
-                .small()
-                .w(COPY_BUTTON_WIDTH)
-                .outline()
-                .icon(IconName::Copy)
-                .clicked()
-            {
+            ui.container(
+                Style::column()
+                    .w(value_width)
+                    .pt(CARD_VALUE_PAD_TOP)
+                    .items_start(),
+            )
+            .children(|ui| {
+                ui.text(display.as_ref())
+                    .mono()
+                    .text_size(CARD_VALUE_FONT)
+                    .letter_spacing(CARD_VALUE_TRACKING)
+                    .text_color(pal.text)
+                    .w(value_width)
+                    .selectable();
+            });
+            if small_button(ui, "复制", true, COPY_BUTTON_WIDTH, pal).clicked() {
                 copy_clicked = true;
             }
         } else {
-            ui.text("—")
-                .mono()
-                .text_size(12.0)
-                .text_color(t.muted_foreground)
-                .w(value_width);
+            ui.container(
+                Style::column()
+                    .w(value_width)
+                    .pt(CARD_VALUE_PAD_TOP)
+                    .items_start(),
+            )
+            .children(|ui| {
+                ui.text("—")
+                    .mono()
+                    .text_size(CARD_VALUE_FONT)
+                    .text_color(pal.dim)
+                    .w(value_width);
+            });
         }
     });
 
     copy_clicked
 }
 
-/// 标签列宽：时间戳与 HTML 页的标签较长，其余页面的标签较短，让结果值拥有更多空间。
-fn label_width_for(page: Page) -> f32 {
-    match page {
-        Page::Timestamp | Page::HtmlEscape => 200.0,
-        _ => 110.0,
-    }
+/// 旧版标签列宽：文字自然宽度（向上取整）按 CPUI 的字体度量差补偿后，夹在 96–200px。
+/// 抽成纯函数，便于单测检查旧截图里 173 / 200 / 96 三个典型列宽。
+fn card_label_width(measured: f32) -> f32 {
+    (measured.ceil() * CARD_LABEL_SCALE)
+        .ceil()
+        .clamp(CARD_LABEL_MIN, CARD_LABEL_MAX)
 }
 
-/// 时区勾选行：整行可点击，勾选框与文字颜色随主题变化。返回 `true` 表示点击切换。
+/// 时区勾选行：与旧版一致，整行 32px 高、左右 8px、6px 圆角，整行可点击；
+/// 15px 方框 + 10px 间距，选中时方框为强调色并显示深色 ✓，文字变为正文色。
 fn timezone_row(
     ui: &mut Ui<'_>,
     timezone: &'static TimeZoneInfo,
     selected: bool,
-    t: &Theme,
+    pal: &Palette,
 ) -> bool {
+    let hover_bg = pal.tz_hover_bg;
     let (_, response) = ui
         .container(
             Style::row()
                 .w_fill()
-                .h(30.0)
+                .h(32.0)
                 .px(8.0)
                 .gap(10.0)
                 .items_center()
                 .rounded(6.0),
         )
-        .hover(move |s| s.bg(t.muted))
+        .hover(move |style| style.bg(hover_bg))
         .children_with_response(|ui| {
             ui.container(
                 Style::row()
-                    .size(16.0, 16.0)
+                    .size(15.0, 15.0)
                     .items_center()
                     .justify_center()
                     .rounded(4.0)
-                    .border(1.0, if selected { t.accent } else { t.border_strong })
-                    .bg(if selected { t.accent } else { t.accent.alpha(0.0) }),
+                    .border(1.0, if selected { pal.accent } else { pal.checkbox_border })
+                    .bg(if selected { pal.accent } else { clear() }),
             )
             .children(|ui| {
                 if selected {
-                    ui.icon(IconName::Check)
-                        .size(10.0)
-                        .text_color(t.accent_foreground);
+                    ui.text("✓")
+                        .text_size(10.0)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.checkmark);
                 }
             });
             ui.text(format!("UTC{} {}", timezone.key, timezone.name))
                 .text_size(12.5)
-                .text_color(if selected { t.foreground } else { t.muted_foreground });
+                .text_color(if selected { pal.text } else { pal.muted });
         });
     if response.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
@@ -1289,7 +1656,7 @@ impl Plugin for CodeHelperPlugin {
     /// 其余工具通过插件内标签栏或 `timestamp <旧关键字> <参数>` 命令形式使用。
     const KEYWORD: &'static str = "timestamp";
     const DESCRIPTION: &'static str = "时间戳、UUID、哈希、Base64、URL、Unicode、进制转换与 HTML 转义";
-    const VERSION: &'static str = "0.2.0";
+    const VERSION: &'static str = "0.2.1";
 
     fn new(_host: &HostApi) -> Self {
         Self {
@@ -1313,86 +1680,84 @@ impl Plugin for CodeHelperPlugin {
             self.apply_query(query);
         }
 
-        let t = ui.theme();
+        let theme = ui.theme();
+        let pal = Palette::for_theme(&theme);
         let page = self.page;
-        let label_width = label_width_for(page);
         let mut action: Option<Action> = None;
 
-        // ---- 顶部标签栏：10 个工具 -----------------------------------------
-        ui.container(Style::row().w_fill().gap(2.0).items_center())
+        // 宿主把插件内容放进一个带 12px 内边距的圆角面板；旧版 GPUI 的根节点则铺满整个面板
+        // （#10131A 通栏底、标签栏底部分隔线通栏）。用 -12px 外边距 + w_fill/h_fill 把根节点
+        // 拉回面板内沿，恢复旧版的通栏布局；宿主面板的 1px 边框与 8px 圆角仍由宿主绘制。
+        ui.container(
+            Style::column()
+                .w_fill()
+                .h_fill()
+                .m(-HOST_PANEL_PAD)
+                .rounded(8.0)
+                .bg(pal.panel),
+        )
+        .children(|ui| {
+            // ---- 顶部标签栏：10 个工具（旧版 38px 高的通栏 tabs strip + 底部分隔线）----
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h(TAB_STRIP_HEIGHT)
+                    .px(TAB_STRIP_PAD_X)
+                    .gap(TAB_GAP)
+                    .items_center(),
+            )
             .children(|ui| {
                 for item in Page::ALL {
                     let active = item == page;
-                    let (_, response) = ui
-                        .container(
-                            Style::row()
-                                .h(TAB_HEIGHT)
-                                .px(9.0)
-                                .items_center()
-                                .justify_center()
-                                .rounded(6.0)
-                                .border(
-                                    1.0,
-                                    if active {
-                                        t.accent.alpha(0.42)
-                                    } else {
-                                        t.accent.alpha(0.0)
-                                    },
-                                )
-                                .bg(if active {
-                                    t.accent.alpha(0.15)
-                                } else {
-                                    t.accent.alpha(0.0)
-                                }),
-                        )
-                        .hover(move |s| if active { s } else { s.bg(t.muted) })
-                        .children_with_response(|ui| {
-                            ui.text(item.title())
-                                .text_size(11.5)
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if active {
-                                    t.accent
-                                } else {
-                                    t.muted_foreground
-                                });
-                        });
-                    if response.hovered() {
-                        ui.set_cursor(CursorIcon::Pointer);
-                    }
-                    if response.clicked() && !active {
+                    if tab_button(ui, item.title(), active, &pal).clicked() && !active {
                         action = Some(Action::Page(item));
                     }
                 }
             });
-        ui.separator();
+            ui.container(Style::row().w_fill().h(1.0).bg(pal.divider))
+                .children(|_| {});
 
-        // ---- 输入框与工具条 -------------------------------------------------
-        ui.container(Style::row().w_fill().gap(8.0).items_center())
+            // ---- 输入框与工具条（旧版 52px 高的一行）--------------------------------
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h(ROW_HEIGHT)
+                    .px(ROW_PAD_X)
+                    .gap(ROW_GAP)
+                    .items_center(),
+            )
             .children(|ui| {
                 if page.has_input() {
-                    let mut input = ui
-                        .text_input(&mut self.input)
-                        .placeholder(page.placeholder())
-                        .autofocus()
-                        .w_fill();
-                    if page.is_mono() {
-                        input = input.mono();
-                    }
-                    let response = input.response();
-                    if response.changed() {
+                    let (input_response, box_response) =
+                        input_box(ui, &mut self.input, page.placeholder(), page.is_mono(), &pal);
+                    if input_response.changed() {
                         self.notice = None;
+                    }
+                    if box_response.clicked() {
+                        ui.focus(&input_response);
                     }
                     match page {
                         Page::Hash | Page::Unicode => {
-                            let changed = ui.segmented(&mut self.out_type).small().children(|group| {
-                                group.item(OutType::Lower, "小写");
-                                group.item(OutType::Upper, "大写");
-                            });
-                            if changed {
+                            if out_type_button(
+                                ui,
+                                "小写",
+                                self.out_type == OutType::Lower,
+                                &pal,
+                            )
+                            .clicked()
+                            {
+                                self.out_type = OutType::Lower;
+                                self.notice = None;
+                            }
+                            if out_type_button(
+                                ui,
+                                "大写",
+                                self.out_type == OutType::Upper,
+                                &pal,
+                            )
+                            .clicked()
+                            {
+                                self.out_type = OutType::Upper;
                                 self.notice = None;
                             }
                         }
@@ -1402,12 +1767,7 @@ impl Plugin for CodeHelperPlugin {
                             } else {
                                 "其他时区"
                             };
-                            if ui
-                                .button(label)
-                                .small()
-                                .outline()
-                                .icon(IconName::Globe)
-                                .clicked()
+                            if small_button(ui, label, false, ACTION_BUTTON_WIDTH, &pal).clicked()
                             {
                                 action = Some(Action::ToggleTimezonePanel);
                             }
@@ -1417,105 +1777,116 @@ impl Plugin for CodeHelperPlugin {
                 } else if page == Page::Uuid {
                     ui.text("随机唯一值（UUID v4）")
                         .text_size(12.5)
-                        .text_color(t.muted_foreground);
+                        .text_color(pal.muted);
                     ui.spacer();
-                    if ui
-                        .button("重新生成")
-                        .small()
-                        .outline()
-                        .icon(IconName::Refresh)
-                        .clicked()
-                    {
+                    if small_button(ui, "重新生成", false, ACTION_BUTTON_WIDTH, &pal).clicked() {
                         action = Some(Action::RegenerateUuid);
                     }
                 } else {
                     ui.text("HTML 转义字符对照表")
                         .text_size(12.5)
-                        .text_color(t.muted_foreground);
+                        .text_color(pal.muted);
                 }
             });
 
-        // ---- 结果（在输入框绘制之后计算，输入当帧即时生效）-------------------
-        let (outputs, hint) = self.compute_outputs();
-        let truncated = outputs
-            .iter()
-            .any(|card| card.value.chars().count() > DISPLAY_LIMIT);
+            // ---- 结果（在输入框绘制之后计算，输入当帧即时生效）-------------------
+            let (outputs, hint) = self.compute_outputs();
+            let truncated = outputs
+                .iter()
+                .any(|card| card.value.chars().count() > DISPLAY_LIMIT);
 
-        if page == Page::Timestamp && self.show_timezone {
-            ui.scroll()
-                .w_fill()
-                .h_fill()
-                .gap(2.0)
-                .scrollbar_gutter()
-                .children(|ui| {
-                    ui.container(Style::column().w_fill().px(6.0).pb(2.0))
-                        .children(|ui| {
-                            ui.text("其他时区（勾选后在结果中显示对应时间）")
-                                .text_size(11.5)
-                                .text_color(t.muted_foreground);
-                        });
-                    for timezone in TIMEZONES.iter() {
-                        let selected = self
-                            .selected_timezones
-                            .iter()
-                            .any(|key| *key == timezone.key);
-                        if timezone_row(ui, timezone, selected, &t) {
-                            action = Some(Action::ToggleTimezone(timezone.key));
-                        }
-                    }
-                });
-        } else if outputs.is_empty() {
             ui.container(
                 Style::column()
                     .w_fill()
                     .h_fill()
-                    .items_center()
-                    .justify_center()
-                    .px(16.0),
+                    .px(BODY_PAD_X)
+                    .pb(2.0),
             )
             .children(|ui| {
-                ui.text(hint.unwrap_or_default())
-                    .text_size(12.5)
-                    .text_color(t.muted_foreground)
-                    .text_align(cpui::Align::Center);
+                if page == Page::Timestamp && self.show_timezone {
+                    ui.scroll()
+                        .w_fill()
+                        .h_fill()
+                        .gap(2.0)
+                        .pb(6.0)
+                        .children(|ui| {
+                            ui.container(Style::column().w_fill().px(8.0).pb(6.0))
+                                .children(|ui| {
+                                    ui.text("其他时区（勾选后在结果中显示对应时间）")
+                                        .text_size(11.5)
+                                        .text_color(pal.dim);
+                                });
+                            for timezone in TIMEZONES.iter() {
+                                let selected = self.selected_timezones.contains(&timezone.key);
+                                if timezone_row(ui, timezone, selected, &pal) {
+                                    action = Some(Action::ToggleTimezone(timezone.key));
+                                }
+                            }
+                        });
+                } else if outputs.is_empty() {
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .h_fill()
+                            .items_center()
+                            .justify_center()
+                            .px(16.0),
+                    )
+                    .children(|ui| {
+                        // 旧版空状态提示用更暗的三级文字（text_dim）。
+                        ui.text(hint.unwrap_or_default())
+                            .text_size(12.5)
+                            .text_color(pal.dim)
+                            .text_align(cpui::Align::Center);
+                    });
+                } else {
+                    // 不调用 scrollbar_gutter：旧版滚动条不占结果列宽，卡片通栏到结果区右缘。
+                    ui.scroll()
+                        .w_fill()
+                        .h_fill()
+                        .gap(CARD_SPACING)
+                        .pb(6.0)
+                        .children(|ui| {
+                            for card in &outputs {
+                                if card_view(ui, card, &pal) {
+                                    action = Some(Action::Copy {
+                                        label: card.label.clone(),
+                                        value: card.value.clone(),
+                                    });
+                                }
+                            }
+                        });
+                }
             });
-        } else {
-            ui.scroll()
-                .w_fill()
-                .h_fill()
-                .gap(6.0)
-                .scrollbar_gutter()
-                .children(|ui| {
-                    for card in &outputs {
-                        if card_view(ui, card, label_width, &t) {
-                            action = Some(Action::Copy {
-                                label: card.label.clone(),
-                                value: card.value.clone(),
-                            });
-                        }
-                    }
-                });
-        }
 
-        // ---- 底部状态：复制反馈 / 截断提示 / 默认说明 -------------------------
-        ui.container(Style::row().w_fill().h(18.0).items_center())
+            // ---- 底部状态：复制反馈 / 截断提示 / 默认说明（旧版 26px 高、18px 左缩进）--
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h(FOOTER_HEIGHT)
+                    .px(FOOTER_PAD_X)
+                    .pb(4.0)
+                    .items_center(),
+            )
             .children(|ui| {
                 if let Some(notice) = &self.notice {
                     ui.text(format!("✓ {notice}"))
-                        .text_size(11.0)
-                        .text_color(t.success);
+                        .text_size(FOOTER_FONT)
+                        .text_color(pal.success);
                 } else if truncated {
                     ui.text(format!(
                         "结果超过 {DISPLAY_LIMIT} 字符，已截断显示；点击「复制」仍得到完整内容"
                     ))
-                    .text_size(11.0)
-                    .text_color(t.warning);
+                    .text_size(FOOTER_FONT)
+                    .text_color(pal.warning);
                 } else {
-                    ui.text("内容实时转换 · 点击结果右侧「复制」按钮复制")
-                        .text_size(11.0)
-                        .text_color(t.muted_foreground);
+                    // 与旧版一致：说明文字为三级灰，按钮名用弯引号 “复制” 包裹。
+                    ui.text("内容实时转换 · 点击结果右侧“复制”按钮复制")
+                        .text_size(FOOTER_FONT)
+                        .text_color(pal.dim);
                 }
             });
+        });
 
         // ---- 应用本帧的点击动作（下一帧重绘时生效）---------------------------
         if let Some(action) = action {
@@ -1911,5 +2282,44 @@ mod tests {
         let shown = display_value(&wide);
         assert_eq!(shown.chars().count(), DISPLAY_LIMIT + 6);
         assert!(shown.starts_with("你"));
+    }
+
+    #[test]
+    fn dark_palette_keeps_old_gpui_tokens() {
+        // 深色模式逐项沿用旧版 GPUI 源码 / 旧截图里的颜色（SKY=#60A5FA，底 #10131A）。
+        let pal = Palette::for_theme(&Theme::dark());
+        assert_eq!(pal.panel, Color::hex(0x10131A));
+        assert_eq!(pal.accent, Color::hex(0x60A5FA));
+        assert_eq!(pal.text, Color::hex(0xE6EAF2));
+        assert_eq!(pal.muted, Color::hex(0x8D96AD));
+        assert_eq!(pal.dim, Color::hex(0x5F6880));
+        assert_eq!(pal.card_bg, Color::hex(0x15181E));
+        assert_eq!(pal.card_border, Color::hex(0x23262B));
+        assert_eq!(pal.tab_active_bg, Color::hex(0x1E2D42));
+        assert_eq!(pal.input_bg, Color::hex(0x14171F));
+        assert_eq!(pal.input_border, Color::hex(0x325077));
+        // 「复制」按钮：蓝描边 + 淡蓝底 + 蓝字；旧的未选中标签 / 复选框是透明的。
+        assert_eq!(pal.copy_bg, Color::hex(0x1E2939));
+        assert_eq!(pal.copy_border, Color::hex(0x345279));
+        assert_eq!(clear().a, 0.0);
+
+        // 浅色模式沿用宿主强调色，其余语义色与深色不同，保证白底上可读。
+        let light_theme = Theme::light();
+        let light = Palette::for_theme(&light_theme);
+        assert_eq!(light.accent, light_theme.accent);
+        assert_ne!(light.panel, pal.panel);
+        assert_ne!(light.card_bg, pal.card_bg);
+        assert_ne!(light.text, pal.text);
+        assert_ne!(light.copy_bg, pal.copy_bg);
+    }
+
+    #[test]
+    fn label_column_matches_old_min_and_max() {
+        // 旧截图里时间戳第一张卡片的标签列是 173px（自然宽度），第二张「…,日期」封顶 200px，
+        // 短标签「时间戳(秒)」取下限 96px；值列据此定位在 x=223 / 250 / 146。
+        assert_eq!(card_label_width(166.6), 173.0);
+        assert_eq!(card_label_width(193.0), 200.0);
+        assert_eq!(card_label_width(55.0), 96.0);
+        assert_eq!(card_label_width(300.0), 200.0);
     }
 }
