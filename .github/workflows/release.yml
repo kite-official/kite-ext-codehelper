@@ -14,7 +14,7 @@ permissions:
 # `Cargo.toml` 通过 `../kite/crates/kite-sdk` 引用 SDK，所以这里把 Kite 检出到
 # 与本仓库同级的目录，再直接 cargo test / cargo build。
 #
-# Kite v0.4.0 起提供 kite-sdk 0.2（ABI v1）与 CPUI 0.4.2；发布后可将下方
+# Kite v0.4.0 起提供 kite-sdk 0.3（ABI v1）与 CPUI 0.4.2；发布后可将下方
 # `ref: main` 固定为该发布标签。
 jobs:
   build:
@@ -25,7 +25,7 @@ jobs:
         with:
           path: extension
 
-      - name: Checkout Kite (kite-sdk 0.2 / CPUI 0.4.2)
+      - name: Checkout Kite (kite-sdk 0.3 / CPUI 0.4.2)
         uses: actions/checkout@v4
         with:
           repository: kite-official/kite

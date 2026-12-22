@@ -1656,8 +1656,12 @@ impl Plugin for CodeHelperPlugin {
     /// 其余工具通过插件内标签栏或 `timestamp <旧关键字> <参数>` 命令形式使用。
     const KEYWORD: &'static str = "timestamp";
     const DESCRIPTION: &'static str = "时间戳、UUID、哈希、Base64、URL、Unicode、进制转换与 HTML 转义";
-    const VERSION: &'static str = "0.2.1";
+    const VERSION: &'static str = "0.2.2";
 
+    const AUTHOR: &'static str = "Kite";
+    const ICON: &'static str = "Clock";
+    const ACCENT: u32 = 0x60A5FA;
+    const HOMEPAGE: &'static str = "https://github.com/kite-official/kite-ext-codehelper";
     fn new(_host: &HostApi) -> Self {
         Self {
             page: Page::Timestamp,

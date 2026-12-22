@@ -1,6 +1,6 @@
 # kite-ext-codehelper
 
-Kite 的 **编码小助手**扩展（复刻 uTools「编码小助手 v2.1.1」），**Rust + CPUI 纯 CPU 立即模式渲染（kite-sdk 0.2 / 插件 ABI v1）**，无 WebView、无 GPU 依赖。当前版本 **0.2.1**，面向 Kite v0.4.0。
+Kite 的 **编码小助手**扩展（复刻 uTools「编码小助手 v2.1.1」），**Rust + CPUI 纯 CPU 立即模式渲染（kite-sdk 0.3 / 插件 ABI v1）**，无 WebView、无 GPU 依赖。当前版本 **0.2.2**，面向 Kite v0.4.0。
 
 ![编码小助手截图](docs/screenshot.png)
 
@@ -62,10 +62,10 @@ Kite 的 **编码小助手**扩展（复刻 uTools「编码小助手 v2.1.1」�
 ## 兼容性与安装
 
 - **宿主**：Kite **v0.4.0** 及以上（Windows x64 MSVC）；
-- **依赖与 ABI**：`kite-sdk` 0.2（Kite 插件 ABI v1：`Plugin` trait + `export_plugin!`，DLL 导出 `kite_plugin_*` 六个符号）、`cpui = "=0.4.2"`（必须与宿主精确一致）；
-- **当前版本**：**0.2.1**。旧版 GPUI 扩展 DLL 无法在新宿主中运行，请用本仓库的新版本替换旧的 `kite_ext_codehelper.dll`。
+- **依赖与 ABI**：`kite-sdk` 0.3（Kite 插件 ABI v1：`Plugin` trait + `export_plugin!`，DLL 导出 `kite_plugin_*` 六个必选符号 + 可选 `kite_plugin_metadata` 元数据导出）、`cpui = "=0.4.2"`（必须与宿主精确一致）；
+- **当前版本**：**0.2.2**。旧版 GPUI 扩展 DLL 无法在新宿主中运行，请用本仓库的新版本替换旧的 `kite_ext_codehelper.dll`。
 
-从本仓库的 [Releases](https://github.com/kite-official/kite-ext-codehelper/releases) 下载 **v0.2.1**（或更新的 0.2.x）的
+从本仓库的 [Releases](https://github.com/kite-official/kite-ext-codehelper/releases) 下载 **v0.2.2**（或更新的 0.2.x）的
 `kite-ext-codehelper-windows-x64.zip`，解压得到 `kite_ext_codehelper.dll`，放到以下任一位置：
 
 - `%APPDATA%\Kite\extensions\`（推荐；也可把 zip / DLL 拖到 Kite 窗口上安装，在「设置 → 扩展管理」中查看）；
@@ -78,11 +78,11 @@ Kite 的 **编码小助手**扩展（复刻 uTools「编码小助手 v2.1.1」�
 
 ## 本地开发
 
-`Cargo.toml` 通过 `../kite/crates/kite-sdk` 引用 SDK，因此需要把 Kite 仓库（提供 `kite-sdk` 0.2 与 CPUI 0.4.2）与本仓库放在同一级目录：
+`Cargo.toml` 通过 `../kite/crates/kite-sdk` 引用 SDK，因此需要把 Kite 仓库（提供 `kite-sdk` 0.3 与 CPUI 0.4.2）与本仓库放在同一级目录：
 
 ```text
 kite-official/
-  kite/                  # Kite 宿主与 crates/kite-sdk 0.2（CPUI 0.4.2）
+  kite/                  # Kite 宿主与 crates/kite-sdk 0.3（CPUI 0.4.2）
   kite-ext-codehelper/   # 本仓库
 ```
 
@@ -122,7 +122,7 @@ $env:KITE_DATA_DIR = "$w\data"; $env:KITE_PLUGIN_DIR = "$w\plugins"
 & $preview "$w\shot-query.bmp" --ext-keyword timestamp --query "timestamp md5 hello" --frames 4
 ```
 
-预览产物是 BMP（可转成 PNG）；`docs/screenshot.png` 即由 `--ext-keyword timestamp` 的预览图转换而来。预览 stdout 应包含 `plugin: 编码小助手 (timestamp) v0.2.1`，且没有 `plugin error`。
+预览产物是 BMP（可转成 PNG）；`docs/screenshot.png` 即由 `--ext-keyword timestamp` 的预览图转换而来。预览 stdout 应包含 `plugin: 编码小助手 (timestamp) v0.2.2`，且没有 `plugin error`。
 
 构建要求与注意事项：
 
@@ -133,7 +133,7 @@ $env:KITE_DATA_DIR = "$w\data"; $env:KITE_PLUGIN_DIR = "$w\plugins"
 
 ## CI 与发布
 
-本仓库的 `.github/workflows/release.yml` 是自包含的工作流：在 `windows-latest` 上固定工具链 `1.100.0-x86_64-pc-windows-msvc`，检出本仓库到 `extension/`、Kite（`ref: main`，提供 `kite-sdk` 0.2 / CPUI 0.4.2）到 `kite/` 为同级目录 → 在 `extension/` 执行 `cargo test --locked --target-dir target` → `cargo build --release --locked --target-dir target` → 打包 `kite-ext-codehelper-windows-x64.zip` 并上传 artifact。
+本仓库的 `.github/workflows/release.yml` 是自包含的工作流：在 `windows-latest` 上固定工具链 `1.100.0-x86_64-pc-windows-msvc`，检出本仓库到 `extension/`、Kite（`ref: main`，提供 `kite-sdk` 0.3 / CPUI 0.4.2）到 `kite/` 为同级目录 → 在 `extension/` 执行 `cargo test --locked --target-dir target` → `cargo build --release --locked --target-dir target` → 打包 `kite-ext-codehelper-windows-x64.zip` 并上传 artifact。
 
 - 推送 `main`、PR 或手动 `workflow_dispatch` 会运行测试 / 构建并上传 zip artifact；
 - 推送 `v*` 标签时额外创建 / 更新 GitHub Release 并附带该 zip；
@@ -142,8 +142,8 @@ $env:KITE_DATA_DIR = "$w\data"; $env:KITE_PLUGIN_DIR = "$w\plugins"
 ## 目录结构
 
 ```text
-Cargo.toml                      包名、cdylib 目标、kite-sdk 0.2 / CPUI 0.4.2 依赖
-Cargo.lock                      依赖锁定（含 kite-sdk 0.2、cpui 0.4.2）
+Cargo.toml                      包名、cdylib 目标、kite-sdk 0.3 / CPUI 0.4.2 依赖
+Cargo.lock                      依赖锁定（含 kite-sdk 0.3、cpui 0.4.2）
 src/lib.rs                      纯计算函数（时间解析、哈希、Base64、URL、Unicode、进制、HTML 转义）、
                                 CPUI 界面、Plugin 实现、export_plugin!、单元测试
 .github/workflows/release.yml   自包含的测试 / 构建 / 打包 / 发布工作流
